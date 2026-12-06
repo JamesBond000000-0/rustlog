@@ -2,13 +2,15 @@ mod reader;
 
 use self::reader::{LogsReader, COMPRESSED_CHANNEL_FILE, UNCOMPRESSED_CHANNEL_FILE};
 use crate::{
-    db::schema::{StructuredMessage, UnstructuredMessage, MESSAGES_STRUCTURED_TABLE},
+    db::{
+        schema::{StructuredMessage, UnstructuredMessage},
+        Db,
+    },
     logs::extract::{extract_raw_timestamp, extract_user_id},
     migrator::reader::ChannelLogDateMap,
 };
 use anyhow::{anyhow, Context};
 use chrono::{DateTime, Datelike, TimeZone, Utc};
-use clickhouse::inserter::Inserter;
 use flate2::bufread::GzDecoder;
 use indexmap::IndexMap;
 use std::{
@@ -20,24 +22,24 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
-    time::{Duration, Instant},
+    time::Instant,
 };
 use tmi::Command;
 use tokio::sync::Semaphore;
 use tracing::{debug, error, info, warn};
 
-const INSERT_BATCH_SIZE: u64 = 10_000_000;
+const INSERT_BATCH_SIZE: usize = 50_000;
 
 #[derive(Clone)]
 pub struct Migrator {
-    db: clickhouse::Client,
+    db: Db,
     source_logs_path: String,
     channel_ids: Arc<Vec<String>>,
 }
 
 impl Migrator {
     pub async fn new(
-        db: clickhouse::Client,
+        db: Db,
         source_logs_path: String,
         channel_ids: Vec<String>,
     ) -> anyhow::Result<Migrator> {
@@ -102,15 +104,7 @@ impl Migrator {
                     let migrated_percentage = migrated_percentage.clone();
 
                     let handle = tokio::spawn(async move {
-                        let mut inserter = migrator
-                            .db
-                            .inserter(MESSAGES_STRUCTURED_TABLE)?
-                            .with_timeouts(
-                                Some(Duration::from_secs(30)),
-                                Some(Duration::from_secs(180)),
-                            )
-                            .with_max_rows(INSERT_BATCH_SIZE)
-                            .with_period(Some(Duration::from_secs(15)));
+                        let mut batch: Vec<StructuredMessage<'static>> = Vec::new();
 
                         info!("Migrating channel {channel_id} date {year}-{month}");
 
@@ -119,7 +113,7 @@ impl Migrator {
                                 .with_ymd_and_hms(year.try_into().unwrap(), month, day, 0, 0, 0)
                                 .unwrap();
                             let day_bytes = migrator
-                                .migrate_day(&root_path, &channel_id, date, &mut inserter)
+                                .migrate_day(&root_path, &channel_id, date, &mut batch)
                                 .await
                                 .with_context(|| {
                                     format!("Could not migrate channel {channel_id} date {date}")
@@ -142,12 +136,13 @@ impl Migrator {
                         }
 
                         debug!("Flushing messages");
-                        let stats = inserter.end().await.context("Could not flush messages")?;
-                        if stats.rows > 0 {
-                            info!(
-                                "DB: {} entries ({} transactions) have been inserted",
-                                stats.rows, stats.transactions,
-                            );
+                        if !batch.is_empty() {
+                            let rows = batch.len();
+                            migrator
+                                .db
+                                .insert_messages(&batch)
+                                .context("Could not flush messages")?;
+                            info!("DB: {} entries have been inserted", rows);
                         }
 
                         drop(permit);
@@ -176,12 +171,12 @@ impl Migrator {
     }
 
     // Returns the number of read bytes
-    async fn migrate_day<'a>(
+    async fn migrate_day(
         &self,
         root_path: &Path,
-        channel_id: &'a str,
+        channel_id: &str,
         date: DateTime<Utc>,
-        inserter: &mut Inserter<StructuredMessage<'a>>,
+        batch: &mut Vec<StructuredMessage<'static>>,
     ) -> anyhow::Result<usize> {
         let day_path = get_day_path(root_path, channel_id, date);
 
@@ -193,51 +188,57 @@ impl Migrator {
             let file_reader = BufReader::new(File::open(&compressed_file_path)?);
             let gz = BufReader::new(GzDecoder::new(file_reader));
 
-            self.migrate_reader(gz, date, channel_id, inserter).await
+            self.migrate_reader(gz, date, channel_id, batch).await
         } else if uncompressed_file_path.exists() {
             debug!("Reading uncompressed log {uncompressed_file_path:?}");
             let file_reader = BufReader::new(File::open(&uncompressed_file_path)?);
 
-            self.migrate_reader(file_reader, date, channel_id, inserter)
+            self.migrate_reader(file_reader, date, channel_id, batch)
                 .await
         } else {
             Err(anyhow!("File does not exist"))
         }
     }
 
-    async fn migrate_reader<'a, R: BufRead>(
+    async fn migrate_reader<R: BufRead>(
         &self,
         reader: R,
         datetime: DateTime<Utc>,
-        channel_id: &'a str,
-        inserter: &mut Inserter<StructuredMessage<'a>>,
+        channel_id: &str,
+        batch: &mut Vec<StructuredMessage<'static>>,
     ) -> anyhow::Result<usize> {
         let mut read_bytes = 0;
 
         for (i, line) in reader.lines().enumerate() {
             let line = line.with_context(|| format!("Could not read line {i} from input"))?;
             read_bytes += line.len() + 1; // Add 1 byte for newline symbol
-            write_line(channel_id, line, inserter, datetime)
+            write_line(channel_id, line, batch, datetime)
                 .await
-                .with_context(|| format!("Could not write line {i} to inserter"))?;
+                .with_context(|| format!("Could not write line {i} to the batch"))?;
+
+            if batch.len() >= INSERT_BATCH_SIZE {
+                let rows = batch.len();
+                self.db.insert_messages(batch)?;
+                batch.clear();
+                info!("DB: {} entries have been inserted", rows);
+            }
         }
 
-        let stats = inserter.commit().await?;
-        if stats.rows > 0 {
-            info!(
-                "DB: {} entries ({} transactions) have been inserted",
-                stats.rows, stats.transactions,
-            );
+        if !batch.is_empty() {
+            let rows = batch.len();
+            self.db.insert_messages(batch)?;
+            batch.clear();
+            info!("DB: {} entries have been inserted", rows);
         }
 
         Ok(read_bytes)
     }
 }
 
-async fn write_line<'a>(
-    channel_id: &'a str,
+async fn write_line(
+    channel_id: &str,
     raw: String,
-    inserter: &mut Inserter<StructuredMessage<'_>>,
+    batch: &mut Vec<StructuredMessage<'static>>,
     datetime: DateTime<Utc>,
 ) -> anyhow::Result<()> {
     match tmi::IrcMessageRef::parse(&raw) {
@@ -262,10 +263,7 @@ async fn write_line<'a>(
             };
             match StructuredMessage::from_unstructured(&unstructured) {
                 Ok(msg) => {
-                    // This is safe because despite the function signature,
-                    // `inserter.write` only uses the value for serialization at the time of the method call, and not later
-                    let msg: StructuredMessage<'static> = unsafe { std::mem::transmute(msg) };
-                    inserter.write(&msg)?;
+                    batch.push(msg.into_owned());
                 }
                 Err(err) => {
                     error!("Could not convert message {unstructured:?}: {err}");

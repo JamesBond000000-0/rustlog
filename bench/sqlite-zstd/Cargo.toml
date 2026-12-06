@@ -1,0 +1,22 @@
+[package]
+name = "sqlite-zstd-bench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Standalone benchmark crate, intentionally not part of the rustlog
+# binary: it measures whether phiresky/sqlite-zstd transparent
+# compression would pay off for rustlog's JOIN/PART-only data.
+# rusqlite is pinned to the same version the sqlite-zstd crate uses
+# (and that rustlog's SQLite backend uses).
+
+# Note: sqlite-zstd 0.3.5 ships as a cdylib-only crate, so it cannot
+# be linked as a Rust library. The benchmark loads it the other
+# documented way: as a SQLite extension (libsqlite_zstd.so, built by
+# run.sh from the crates.io tarball, whose Cargo.lock pins the
+# zstd-sys version that still compiles).
+[dependencies]
+rusqlite = { version = "0.35", features = ["bundled", "load_extension"] }
+
+[profile.release]
+debug = false

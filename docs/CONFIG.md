@@ -3,11 +3,9 @@
 Configuration is stored in a `config.json` file.
 
 Available options:
-- `clickhouseUrl` (string): Connection URL for Clickhouse. Note that it should start with the protocol (`http://`)
-- `clickhouseDb` (string): Clickhouse database name.
-- `clickhouseUsername` (string): Clickhouse username.
-- `clickhousePassword` (string): Clickhouse password.
-- `clickhouseFlushInterval` (number): Interval (in seconds) of how often messages should be flushed to the database. A lower value means that logs are available sooner at the expensive of higher database load. Defaults to 10.
+- `sqlitePath` (string): Path of the SQLite database file. Defaults to `rustlog.db`. The database is created automatically on first start (WAL mode, `synchronous=NORMAL`).
+- `clickhouseFlushInterval` (number, alias `flushInterval`): Interval (in seconds) of how often messages should be flushed to the database. A lower value means that logs are available sooner at the expense of higher database load. Defaults to 10.
+- Legacy `clickhouseUrl` / `clickhouseDb` / `clickhouseUsername` / `clickhousePassword` values are still accepted so old config files keep loading, but they are ignored: storage is SQLite now and no ClickHouse server is needed.
 - `listenAddress` (string): Listening address for the web server. Defaults to `0.0.0.0:8025`.
 - `channels` (array of strings): List of channel ids to be logged.
 - `clientId` (string): Twitch client id.
@@ -44,15 +42,12 @@ For example:
 }
 ```
 
-Keep the bot token secret. Commands are processed only in private chats and are ignored unless the Telegram sender's numeric user ID is in `telegramAllowedUserIds`. The lookup searches usernames as they appeared in Twitch IRC; it does not merge records across username changes. Existing ClickHouse rows are not deleted or rewritten, but log-reading APIs now filter to JOIN/PART events; only new JOIN/PART events are ingested.
+Keep the bot token secret. Commands are processed only in private chats and are ignored unless the Telegram sender's numeric user ID is in `telegramAllowedUserIds`. The lookup searches usernames as they appeared in Twitch IRC; it does not merge records across username changes. Existing rows are not deleted or rewritten, but log-reading APIs now filter to JOIN/PART events; only new JOIN/PART events are ingested.
 
 Example config:
 ```json
 {
-  "clickhouseUrl": "http://clickhouse:8123",
-  "clickhouseDb": "rustlog",
-  "clickhouseUsername": "user",
-  "clickhousePassword": "SuperSecretPassword",
+  "sqlitePath": "rustlog.db",
   "listenAddress": "0.0.0.0:8025",
   "channels": ["12345"],
   "clientID": "id",

@@ -1,17 +1,13 @@
 version: "3.8"
-  
-services:
-  clickhouse:
-    image: clickhouse/clickhouse-server:24.3
-    volumes:
-      - "rustlog_ch_data:/var/lib/clickhouse:rw"
-    environment:
-      CLICKHOUSE_DB: "rustlog"
-      CLICKHOUSE_USER: "user"
-      CLICKHOUSE_PASSWORD: "SuperSecretPassword"
-    ports:
-      - 8123:8123
-      - 9000:9000
 
-volumes:
-  rustlog_ch_data:
+# Storage is an embedded SQLite file, so there is no database service
+# to run for development anymore. This compose file only runs rustlog
+# itself from the published image for convenience.
+services:
+  rustlog:
+    image: ghcr.io/boring-nick/rustlog:master
+    ports:
+      - 8025:8025
+    volumes:
+      - "./config.json:/config.json"
+      - "./data:/data"

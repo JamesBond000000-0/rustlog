@@ -1,7 +1,7 @@
 # Rustlog
 
 ## Description
-Rustlog is a Twitch logging service based on [justlog](https://github.com/gempir/justlog). It provides the same web UI and API, but it utilizes [Clickhouse](https://clickhouse.com) for storage instead of text files. The IRC collector can be configured to retain only JOIN/PART membership events for selected channels, with optional Telegram commands for channel management, user activity lookups, and per-user JOIN/PART alerts.
+Rustlog is a Twitch logging service based on [justlog](https://github.com/gempir/justlog). It provides the same web UI and API, but it utilizes an embedded [SQLite](https://sqlite.org) database for storage instead of text files, so no separate database server is needed. The IRC collector can be configured to retain only JOIN/PART membership events for selected channels, with optional Telegram commands for channel management, user activity lookups, and per-user JOIN/PART alerts.
 
 
 ## Installation
@@ -11,30 +11,26 @@ Create a `config.json` file (see [CONFIG.md](./docs/CONFIG.md))
 ### Docker
 ```yaml
 version: "3.8"
-  
+
 services:
-  clickhouse:
-    image: clickhouse/clickhouse-server:latest
-    container_name: clickhouse
-    volumes:
-      - "./ch-data:/var/lib/clickhouse:rw"
-    environment:
-      CLICKHOUSE_DB: "rustlog"
-      CLICKHOUSE_USER: "user"
-      CLICKHOUSE_PASSWORD: "SuperSecretPassword"
-    restart: unless-stopped
-        
   rustlog:
     image: ghcr.io/boring-nick/rustlog:master
     container_name: rustlog
     ports:
-      - 8025:8025 
+      - 8025:8025
     volumes:
       - "./config.json:/config.json"
-    depends_on: 
-      - clickhouse
+      - "./data:/data"
+    environment:
+      # Point sqlitePath in config.json at /data/rustlog.db so the
+      # database survives container recreation, e.g.
+      # "sqlitePath": "/data/rustlog.db"
+      RUST_LOG: "info"
     restart: unless-stopped
 ```
+
+Storage is an embedded SQLite file, so there is no database container
+to run alongside rustlog.
 
 ### Linux binary from GitHub Actions
 
@@ -61,8 +57,9 @@ This binary targets x86_64 Linux with glibc 2.35 or newer. The workflow also run
 
 ## Advantages over justlog
 
-- Significantly better storage efficiency (3x+ improvement) thanks to not duplicating log files, more efficient structure and better compression (using ZSTD in Clickhouse)
-- Blazing fast log queries with response streaming and a [highly performant IRC parser](https://github.com/jprochazk/twitch-rs)
+- Significantly better storage efficiency (3x+ improvement) thanks to not duplicating log files and using a single structured table
+- Fast indexed log queries and a [highly performant IRC parser](https://github.com/jprochazk/twitch-rs)
+- No database server to operate: storage is a single SQLite file (WAL mode), which keeps the resident memory footprint small enough for very constrained hosts
 - Support for ndjson logs responses
 
 ## Contributing
@@ -70,7 +67,7 @@ This binary targets x86_64 Linux with glibc 2.35 or newer. The workflow also run
 Requirements:
 - rust
 - yarn
-- docker with docker-compose (optional, will need to set up Clickhouse manually without it)
+- docker with docker-compose (optional)
 
 Steps:
 
@@ -83,17 +80,15 @@ If you already cloned the repo without `--recursive`, you can initialize submodu
 git submodule update --init --recursive
 ```
 
-1. Set up the database (Clickhouse):
+1. Set up the database:
 
-This repository provides a docker-compose to quickly set up Clickhouse. You can use it with:
-```
-docker-compose -f docker-compose.dev.yml up -d
-```
-Alternatively, you can install Clickhouse manually using the [official guide](https://clickhouse.com/docs/en/install).
+No setup is needed. rustlog creates its SQLite database file
+(`sqlitePath`, default `rustlog.db`) and its schema automatically on
+first start.
 
 2. Create a config file
 
-Copy `config.dist.json` to `config.json` and configure your database and twitch credentials. If you installed Clickhouse with Docker, the default database configuration works.
+Copy `config.dist.json` to `config.json` and configure your twitch credentials.
 
 3. Build the frontend:
 ```

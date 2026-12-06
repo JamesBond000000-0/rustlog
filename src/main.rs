@@ -62,22 +62,10 @@ async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
 
     let config = Config::load(&args.config_path)?;
-    let mut db = clickhouse::Client::default()
-        .with_url(&config.clickhouse_url)
-        .with_database(&config.clickhouse_db)
-        .with_compression(clickhouse::Compression::None);
+    let db = db::Db::open(std::path::Path::new(&config.sqlite_path))
+        .context("Could not open SQLite database")?;
 
-    if let Some(user) = &config.clickhouse_username {
-        db = db.with_user(user);
-    }
-
-    if let Some(password) = &config.clickhouse_password {
-        db = db.with_password(password);
-    }
-
-    setup_db(&db, &config.clickhouse_db)
-        .await
-        .context("Could not run DB migrations")?;
+    setup_db(&db).context("Could not run DB migrations")?;
 
     match args.subcommand {
         None => run(config, db).await,
@@ -89,7 +77,7 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
-async fn run(config: Config, db: clickhouse::Client) -> anyhow::Result<()> {
+async fn run(config: Config, db: db::Db) -> anyhow::Result<()> {
     let mut shutdown_rx = listen_shutdown().await;
 
     let helix_client: HelixClient<reqwest::Client> = HelixClient::default();
@@ -172,7 +160,7 @@ async fn run(config: Config, db: clickhouse::Client) -> anyhow::Result<()> {
 }
 
 async fn migrate(
-    db: clickhouse::Client,
+    db: db::Db,
     source_logs_path: String,
     channel_ids: Vec<String>,
     jobs: usize,
