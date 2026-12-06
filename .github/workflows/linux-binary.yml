@@ -1,0 +1,69 @@
+name: Linux binary
+
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [master]
+    tags: ['v*.*.*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux-x86_64:
+    name: Build x86_64 GNU/Linux binary
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository and frontend submodule
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 18
+
+      - name: Install Yarn Classic
+        run: npm install --global yarn@1.22.22
+
+      - name: Build frontend assets
+        working-directory: web
+        run: |
+          yarn install --ignore-optional --frozen-lockfile
+          yarn build
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Run Rust tests
+        run: cargo test --locked --target x86_64-unknown-linux-gnu
+
+      - name: Build release binary
+        run: cargo build --release --locked --target x86_64-unknown-linux-gnu
+
+      - name: Package Linux binary
+        run: |
+          package_dir=package/rustlog-linux-x86_64
+          mkdir -p "$package_dir"
+          install -Dm755 target/x86_64-unknown-linux-gnu/release/rustlog "$package_dir/rustlog"
+          install -m644 config.dist.json "$package_dir/config.dist.json"
+          install -m644 README.md "$package_dir/README.md"
+          install -m644 LICENSE "$package_dir/LICENSE"
+          tar -C package -czf rustlog-linux-x86_64.tar.gz rustlog-linux-x86_64
+          file "$package_dir/rustlog"
+          tar -tzf rustlog-linux-x86_64.tar.gz
+
+      - name: Upload Linux binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustlog-linux-x86_64
+          path: rustlog-linux-x86_64.tar.gz
+          if-no-files-found: error
+          retention-days: 90

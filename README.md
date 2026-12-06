@@ -36,6 +36,20 @@ services:
     restart: unless-stopped
 ```
 
+### Linux binary from GitHub Actions
+
+The **Linux binary** workflow builds and tests an `x86_64-unknown-linux-gnu` release on Ubuntu 22.04. Download the `rustlog-linux-x86_64` artifact from a successful run under the repository's **Actions** tab. It contains the executable, `config.dist.json`, this README, and the license.
+
+```sh
+tar -xzf rustlog-linux-x86_64.tar.gz
+cd rustlog-linux-x86_64
+cp config.dist.json config.json
+# Edit config.json for your ClickHouse and Twitch settings.
+./rustlog
+```
+
+This binary targets x86_64 Linux with glibc 2.35 or newer. The workflow also runs on pull requests and can be started manually from **Actions → Linux binary → Run workflow**.
+
 ### From source
 
 - Follow the [Contributing](Contributing) excluding the last step
