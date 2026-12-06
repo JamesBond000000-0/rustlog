@@ -129,6 +129,8 @@ impl<'a> StructuredMessage<'a> {
             MessageType::PrivMsg | MessageType::UserNotice => {
                 text = text.strip_prefix(':').unwrap_or(text);
             }
+            MessageType::Join => text = "JOIN",
+            MessageType::Part => text = "PART",
             MessageType::ClearChat => {
                 if let Some(cleared_user_login) = irc_message.params() {
                     let cleared_user_login = extract_message_text(cleared_user_login);
@@ -228,6 +230,8 @@ impl<'a> StructuredMessage<'a> {
     pub fn user_friendly_text(&self) -> Cow<'_, str> {
         match self.message_type {
             MessageType::PrivMsg => Cow::Borrowed(extract_message_text(&self.text)),
+            MessageType::Join => Cow::Borrowed("JOIN"),
+            MessageType::Part => Cow::Borrowed("PART"),
             MessageType::ClearChat => match self.text.is_empty() {
                 false => {
                     let cleared_user_login = extract_message_text(&self.text);
@@ -413,7 +417,7 @@ impl<'a> StructuredMessage<'a> {
         }
 
         match self.message_type {
-            MessageType::PrivMsg => {
+            MessageType::PrivMsg | MessageType::Join | MessageType::Part => {
                 let _ = write!(
                     out,
                     " :{name}!{name}@{name}.tmi.twitch.tv",
@@ -441,6 +445,7 @@ impl<'a> StructuredMessage<'a> {
                     let _ = write!(out, " :{}", self.text);
                 }
             }
+            MessageType::Join | MessageType::Part => (),
             _ => {
                 if !self.text.is_empty() {
                     let _ = write!(out, " {}", self.text);
@@ -604,6 +609,50 @@ mod tests {
         };
 
         assert_eq!(expected_message, message);
+    }
+
+    #[test]
+    fn parse_join_and_part_events_without_twitch_tags() {
+        for (raw, expected_type, expected_text) in [
+            (
+                ":alice!alice@alice.tmi.twitch.tv JOIN #rustlog",
+                MessageType::Join,
+                "JOIN",
+            ),
+            (
+                ":alice!alice@alice.tmi.twitch.tv PART #rustlog",
+                MessageType::Part,
+                "PART",
+            ),
+        ] {
+            let unstructured = UnstructuredMessage {
+                channel_id: "12345",
+                user_id: "",
+                timestamp: 1_700_000_000_000,
+                raw,
+            };
+            let message = StructuredMessage::from_unstructured(&unstructured).unwrap();
+
+            assert_eq!(message.message_type, expected_type);
+            assert_eq!(message.channel_login, "rustlog");
+            assert_eq!(message.user_login, "alice");
+            assert_eq!(message.text, expected_text);
+            assert_eq!(message.user_friendly_text(), expected_text);
+
+            let reconstructed_raw = message.to_raw_irc();
+            let reconstructed = IrcMessageRef::parse(&reconstructed_raw).unwrap();
+            let expected_command = match expected_type {
+                MessageType::Join => tmi::Command::Join,
+                MessageType::Part => tmi::Command::Part,
+                _ => unreachable!(),
+            };
+            assert_eq!(reconstructed.command(), expected_command);
+            assert_eq!(reconstructed.channel(), Some("#rustlog"));
+            assert_eq!(
+                reconstructed.prefix().and_then(|prefix| prefix.nick),
+                Some("alice")
+            );
+        }
     }
 
     #[test]

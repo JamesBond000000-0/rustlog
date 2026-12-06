@@ -6,6 +6,7 @@ mod db;
 mod error;
 mod logs;
 mod migrator;
+mod telegram;
 mod web;
 
 pub type Result<T> = std::result::Result<T, error::Error>;
@@ -111,7 +112,7 @@ async fn run(config: Config, db: clickhouse::Client) -> anyhow::Result<()> {
         flush_buffer,
     };
 
-    let (bot_tx, bot_rx) = mpsc::channel(1);
+    let (bot_tx, bot_rx) = mpsc::channel(32);
 
     let login_credentials = StaticLoginCredentials::anonymous();
     let mut bot_handle = tokio::spawn(bot::run(
@@ -121,6 +122,11 @@ async fn run(config: Config, db: clickhouse::Client) -> anyhow::Result<()> {
         shutdown_rx.clone(),
         bot_rx,
     ));
+    let mut telegram_handle = tokio::spawn(telegram::run(
+        app.clone(),
+        bot_tx.clone(),
+        shutdown_rx.clone(),
+    ));
     let mut web_handle = tokio::spawn(web::run(app, shutdown_rx.clone(), bot_tx));
 
     tokio::select! {
@@ -129,7 +135,12 @@ async fn run(config: Config, db: clickhouse::Client) -> anyhow::Result<()> {
 
             let started_at = Instant::now();
 
-            let shutdown_future = try_join_all([bot_handle, web_handle, writer_handle]);
+            let shutdown_future = try_join_all([
+                bot_handle,
+                web_handle,
+                telegram_handle,
+                writer_handle,
+            ]);
             match timeout(Duration::from_secs(SHUTDOWN_TIMEOUT_SECONDS), shutdown_future).await {
                 Ok(Ok(_)) => {
                     debug!("Cleanup finished in {}ms", started_at.elapsed().as_millis());
@@ -147,6 +158,9 @@ async fn run(config: Config, db: clickhouse::Client) -> anyhow::Result<()> {
         }
         _ = &mut web_handle => {
             Err(anyhow!("Web task exited unexpectedly"))
+        }
+        _ = &mut telegram_handle => {
+            Err(anyhow!("Telegram task exited unexpectedly"))
         }
         _ = &mut writer_handle => {
             Err(anyhow!("Writer task exited unexpectedly"))
