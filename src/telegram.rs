@@ -285,19 +285,21 @@ async fn add_channels(
         ));
     }
 
-    let monitored = app.config.channels.read().unwrap();
-    let mut channel_ids_to_add = Vec::new();
-    let mut channel_names_to_add = Vec::new();
-    let mut seen_ids = HashSet::new();
-    for login in requested {
-        if let Some(channel_id) = ids_by_login.get(&login) {
-            if !monitored.contains(channel_id) && seen_ids.insert(channel_id.clone()) {
-                channel_ids_to_add.push(channel_id.clone());
-                channel_names_to_add.push(login);
+    let (channel_ids_to_add, channel_names_to_add) = {
+        let monitored = app.config.channels.read().unwrap();
+        let mut channel_ids_to_add = Vec::new();
+        let mut channel_names_to_add = Vec::new();
+        let mut seen_ids = HashSet::new();
+        for login in requested {
+            if let Some(channel_id) = ids_by_login.get(&login) {
+                if !monitored.contains(channel_id) && seen_ids.insert(channel_id.clone()) {
+                    channel_ids_to_add.push(channel_id.clone());
+                    channel_names_to_add.push(login);
+                }
             }
         }
-    }
-    drop(monitored);
+        (channel_ids_to_add, channel_names_to_add)
+    };
 
     if channel_ids_to_add.is_empty() {
         return Ok("指定されたチャンネルはすでに監視対象です。".to_owned());
@@ -337,19 +339,21 @@ async fn remove_channels(
         ));
     }
 
-    let monitored = app.config.channels.read().unwrap();
-    let mut channel_ids_to_remove = Vec::new();
-    let mut channel_names_to_remove = Vec::new();
-    let mut seen_ids = HashSet::new();
-    for login in requested {
-        if let Some(channel_id) = ids_by_login.get(&login) {
-            if monitored.contains(channel_id) && seen_ids.insert(channel_id.clone()) {
-                channel_ids_to_remove.push(channel_id.clone());
-                channel_names_to_remove.push(login);
+    let (channel_ids_to_remove, channel_names_to_remove) = {
+        let monitored = app.config.channels.read().unwrap();
+        let mut channel_ids_to_remove = Vec::new();
+        let mut channel_names_to_remove = Vec::new();
+        let mut seen_ids = HashSet::new();
+        for login in requested {
+            if let Some(channel_id) = ids_by_login.get(&login) {
+                if monitored.contains(channel_id) && seen_ids.insert(channel_id.clone()) {
+                    channel_ids_to_remove.push(channel_id.clone());
+                    channel_names_to_remove.push(login);
+                }
             }
         }
-    }
-    drop(monitored);
+        (channel_ids_to_remove, channel_names_to_remove)
+    };
 
     if channel_ids_to_remove.is_empty() {
         return Ok("指定されたチャンネルは監視対象にありません。".to_owned());
