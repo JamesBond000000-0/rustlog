@@ -2,13 +2,17 @@ use crate::{
     app::App,
     db::schema::{StructuredMessage, UnstructuredMessage},
     logs::extract::{extract_raw_timestamp, extract_user_id, MessageWithTags},
+    telegram::AlertNotification,
     ShutdownRx,
 };
 use anyhow::{anyhow, Context};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use lazy_static::lazy_static;
 use prometheus::{register_int_counter_vec, IntCounterVec};
-use std::time::Duration;
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 use tokio::{
     sync::mpsc::{Receiver, Sender},
     time::sleep,
@@ -22,13 +26,14 @@ use twitch_irc::{
 
 const CHANNEL_REJOIN_INTERVAL_SECONDS: u64 = 3600;
 const CHANENLS_REFETCH_RETRY_INTERVAL_SECONDS: u64 = 5;
+const ALERT_USER_REFRESH_INTERVAL_SECONDS: u64 = 300;
 
 type TwitchClient<C> = TwitchIRCClient<SecureTCPTransport, C>;
 
 #[derive(Debug)]
 pub enum BotMessage {
-    JoinChannels(Vec<String>),
-    PartChannels(Vec<String>),
+    JoinChannelIds(Vec<String>),
+    PartChannelIds(Vec<String>),
 }
 
 lazy_static! {
@@ -48,8 +53,9 @@ pub async fn run<C: LoginCredentials>(
     writer_tx: Sender<StructuredMessage<'static>>,
     shutdown_rx: ShutdownRx,
     command_rx: Receiver<BotMessage>,
+    alert_tx: Sender<AlertNotification>,
 ) {
-    let bot = Bot::new(app, writer_tx);
+    let bot = Bot::new(app, writer_tx, alert_tx);
     bot.run(login_credentials, shutdown_rx, command_rx).await;
 }
 
@@ -57,11 +63,20 @@ pub async fn run<C: LoginCredentials>(
 struct Bot {
     app: App,
     writer_tx: Sender<StructuredMessage<'static>>,
+    alert_tx: Sender<AlertNotification>,
 }
 
 impl Bot {
-    pub fn new(app: App, writer_tx: Sender<StructuredMessage<'static>>) -> Bot {
-        Self { app, writer_tx }
+    pub fn new(
+        app: App,
+        writer_tx: Sender<StructuredMessage<'static>>,
+        alert_tx: Sender<AlertNotification>,
+    ) -> Bot {
+        Self {
+            app,
+            writer_tx,
+            alert_tx,
+        }
     }
 
     pub async fn run<C: LoginCredentials>(
@@ -72,6 +87,46 @@ impl Bot {
     ) {
         let client_config = ClientConfig::new_simple(login_credentials);
         let (mut receiver, client) = TwitchIRCClient::<SecureTCPTransport, C>::new(client_config);
+
+        // Twitch membership JOIN/PART lines often omit user IDs. Refresh alert target
+        // IDs into the login cache so renamed targets continue matching by their current login.
+        let refresh_app = self.app.clone();
+        let mut refresh_shutdown_rx = shutdown_rx.clone();
+        tokio::spawn(async move {
+            loop {
+                let target_user_ids = refresh_app
+                    .config
+                    .telegram_alerts
+                    .read()
+                    .unwrap()
+                    .values()
+                    .flat_map(|user_ids| user_ids.iter().cloned())
+                    .collect::<HashSet<_>>();
+
+                if !target_user_ids.is_empty()
+                    && refresh_app
+                        .config
+                        .telegram_bot_token
+                        .as_deref()
+                        .is_some_and(|token| !token.trim().is_empty())
+                {
+                    if let Err(err) = refresh_app
+                        .get_users(target_user_ids.into_iter().collect(), vec![], true)
+                        .await
+                    {
+                        warn!("Could not refresh alert target users: {err}");
+                    }
+                }
+
+                tokio::select! {
+                    _ = sleep(Duration::from_secs(ALERT_USER_REFRESH_INTERVAL_SECONDS)) => {},
+                    _ = refresh_shutdown_rx.changed() => {
+                        debug!("Stopping alert target refresh task");
+                        break;
+                    }
+                }
+            }
+        });
 
         let app = self.app.clone();
         let join_client = client.clone();
@@ -107,28 +162,20 @@ impl Bot {
         tokio::spawn(async move {
             while let Some(msg) = command_rx.recv().await {
                 match msg {
-                    BotMessage::JoinChannels(channels) => {
+                    BotMessage::JoinChannelIds(channel_ids) => {
                         if let Err(err) = bot
-                            .update_channels(
-                                &msg_client,
-                                &channels.iter().map(String::as_str).collect::<Vec<_>>(),
-                                ChannelAction::Join,
-                            )
+                            .update_channel_ids(&msg_client, &channel_ids, ChannelAction::Join)
                             .await
                         {
                             error!("Could not join channels: {err}");
                         }
                     }
-                    BotMessage::PartChannels(channels) => {
+                    BotMessage::PartChannelIds(channel_ids) => {
                         if let Err(err) = bot
-                            .update_channels(
-                                &msg_client,
-                                &channels.iter().map(String::as_str).collect::<Vec<_>>(),
-                                ChannelAction::Part,
-                            )
+                            .update_channel_ids(&msg_client, &channel_ids, ChannelAction::Part)
                             .await
                         {
-                            error!("Could not join channels: {err}");
+                            error!("Could not part channels: {err}");
                         }
                     }
                 }
@@ -233,11 +280,24 @@ impl Bot {
             return Ok(());
         }
 
+        let event_name = match parsed.command() {
+            tmi::Command::Join => "JOIN",
+            tmi::Command::Part => "PART",
+            _ => unreachable!("Only JOIN/PART commands are accepted above"),
+        };
+        let user_login = parsed
+            .prefix()
+            .and_then(|prefix| prefix.nick)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
         let user_id = extract_user_id(&parsed)
             .map(ToOwned::to_owned)
             .or_else(|| {
-                let user_login = parsed.prefix().and_then(|prefix| prefix.nick)?;
-                self.app.users.get_id(user_login).flatten()
+                if user_login.is_empty() {
+                    None
+                } else {
+                    self.app.users.get_id(&user_login).flatten()
+                }
             })
             .unwrap_or_default();
 
@@ -264,16 +324,78 @@ impl Bot {
             timestamp,
             raw: &raw_irc,
         };
-        match StructuredMessage::from_unstructured(&unstructured) {
+        let logged = match StructuredMessage::from_unstructured(&unstructured) {
             Ok(msg) => {
                 self.writer_tx.send(msg.into_owned()).await?;
+                true
             }
             Err(err) => {
                 error!("Could not convert JOIN/PART event {unstructured:?} to be logged: {err}");
+                false
             }
+        };
+
+        if logged && !user_id.is_empty() && !user_login.is_empty() {
+            self.notify_alert_subscribers(
+                &user_id,
+                &user_login,
+                &channel_login,
+                event_name,
+                timestamp,
+            )
+            .await;
         }
 
         Ok(())
+    }
+
+    async fn notify_alert_subscribers(
+        &self,
+        user_id: &str,
+        user_login: &str,
+        channel_login: &str,
+        event_name: &str,
+        timestamp: u64,
+    ) {
+        let telegram_enabled = self
+            .app
+            .config
+            .telegram_bot_token
+            .as_deref()
+            .is_some_and(|token| !token.trim().is_empty());
+        if !telegram_enabled {
+            return;
+        }
+
+        let recipients = {
+            let subscriptions = self.app.config.telegram_alerts.read().unwrap();
+            subscriptions
+                .iter()
+                .filter_map(|(telegram_user_id, target_user_ids)| {
+                    (self
+                        .app
+                        .config
+                        .telegram_allowed_user_ids
+                        .contains(telegram_user_id)
+                        && target_user_ids.contains(user_id))
+                    .then_some(*telegram_user_id)
+                })
+                .collect::<Vec<_>>()
+        };
+        if recipients.is_empty() {
+            return;
+        }
+
+        let text = format_alert_message(user_login, channel_login, event_name, timestamp);
+        for telegram_user_id in recipients {
+            let notification = AlertNotification {
+                telegram_user_id,
+                text: text.clone(),
+            };
+            if self.alert_tx.try_send(notification).is_err() {
+                warn!("Could not queue Telegram alert (queue full or notifier unavailable)");
+            }
+        }
     }
 
     async fn handle_command<C: LoginCredentials>(
@@ -341,7 +463,7 @@ impl Bot {
             return Err(anyhow!("no channels specified"));
         }
 
-        let channels = self
+        let resolved_channels = self
             .app
             .get_users(
                 vec![],
@@ -350,6 +472,46 @@ impl Bot {
             )
             .await?;
 
+        self.update_resolved_channels(client, resolved_channels, action)
+            .await
+    }
+
+    async fn update_channel_ids<C: LoginCredentials>(
+        &self,
+        client: &TwitchClient<C>,
+        channel_ids: &[String],
+        action: ChannelAction,
+    ) -> anyhow::Result<()> {
+        if channel_ids.is_empty() {
+            return Err(anyhow!("no channel ids specified"));
+        }
+
+        // Resolve IDs back to their current Twitch logins only for IRC JOIN/PART.
+        // The stable IDs, not those mutable logins, are what we persist in config.
+        let resolved_channels = self
+            .app
+            .get_users(channel_ids.to_vec(), vec![], true)
+            .await?;
+        let requested_ids = channel_ids.iter().cloned().collect::<HashSet<_>>();
+        let missing_ids = requested_ids
+            .iter()
+            .filter(|channel_id| !resolved_channels.contains_key(*channel_id))
+            .cloned()
+            .collect::<Vec<_>>();
+        if !missing_ids.is_empty() {
+            return Err(anyhow!("Could not resolve channel IDs: {missing_ids:?}"));
+        }
+
+        self.update_resolved_channels(client, resolved_channels, action)
+            .await
+    }
+
+    async fn update_resolved_channels<C: LoginCredentials>(
+        &self,
+        client: &TwitchClient<C>,
+        channels: HashMap<String, String>,
+        action: ChannelAction,
+    ) -> anyhow::Result<()> {
         {
             let mut config_channels = self.app.config.channels.write().unwrap();
 
@@ -373,7 +535,6 @@ impl Bot {
         }
 
         self.app.config.save()?;
-
         Ok(())
     }
 }
@@ -381,4 +542,34 @@ impl Bot {
 enum ChannelAction {
     Join,
     Part,
+}
+
+fn format_alert_message(
+    user_login: &str,
+    channel_login: &str,
+    event_name: &str,
+    timestamp: u64,
+) -> String {
+    let timestamp = i64::try_from(timestamp)
+        .ok()
+        .and_then(DateTime::<Utc>::from_timestamp_millis)
+        .map(|timestamp| timestamp.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+        .unwrap_or_else(|| "時刻不明".to_owned());
+
+    format!(
+        "🔔 Alert: @{user_login} が監視対象チャンネル #{channel_login} で {event_name} を検知しました（{timestamp}）"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_alert_message;
+
+    #[test]
+    fn formats_alert_with_channel_event_and_utc_timestamp() {
+        assert_eq!(
+            format_alert_message("alice", "rustlog", "JOIN", 1_700_000_000_000),
+            "🔔 Alert: @alice が監視対象チャンネル #rustlog で JOIN を検知しました（2023-11-14 22:13:20 UTC）"
+        );
+    }
 }

@@ -8,16 +8,41 @@ use anyhow::{anyhow, Context};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use std::{collections::HashSet, time::Duration};
-use tokio::{sync::mpsc::Sender, time::sleep};
+use tokio::{
+    sync::mpsc::{Receiver, Sender},
+    time::sleep,
+};
 use tracing::{debug, info, warn};
 
 const LONG_POLL_SECONDS: u64 = 25;
 const REQUEST_TIMEOUT_SECONDS: u64 = 35;
 const RETRY_INTERVAL_SECONDS: u64 = 5;
 const LIST_CHANNEL_LIMIT: usize = 50;
-const HELP_MESSAGE: &str = "Rustlog Telegramコマンド:\n/add <channel> [channel ...] — Twitchチャンネルを監視対象に追加\n/remove <channel> [channel ...] — 監視対象から解除\n/channels — 監視対象一覧\n/find <username> — JOIN/PART検出先と時刻（UTC）を表示\n/help — このヘルプを表示";
+const LIST_ALERT_LIMIT: usize = 50;
+const HELP_MESSAGE: &str = concat!(
+    "Rustlog Telegramコマンド:\n",
+    "/add <channel> [channel ...] — Twitchチャンネルを監視対象に追加\n",
+    "/remove <channel> [channel ...] — 監視対象から解除\n",
+    "/channels — 監視対象一覧\n",
+    "/find <username> — JOIN/PART検出先と時刻（UTC）を表示\n",
+    "/alert <username> — そのユーザーのJOIN/PART通知を受け取る\n",
+    "/unalert <username> — Alertを解除\n",
+    "/alerts — Alert登録一覧\n",
+    "/help — このヘルプを表示",
+);
 
-pub async fn run(app: App, bot_tx: Sender<BotMessage>, mut shutdown_rx: ShutdownRx) {
+#[derive(Debug)]
+pub struct AlertNotification {
+    pub telegram_user_id: i64,
+    pub text: String,
+}
+
+pub async fn run(
+    app: App,
+    bot_tx: Sender<BotMessage>,
+    mut alert_rx: Receiver<AlertNotification>,
+    mut shutdown_rx: ShutdownRx,
+) {
     let token = app
         .config
         .telegram_bot_token
@@ -33,7 +58,9 @@ pub async fn run(app: App, bot_tx: Sender<BotMessage>, mut shutdown_rx: Shutdown
     };
 
     if app.config.telegram_allowed_user_ids.is_empty() {
-        warn!("Telegram bot is configured, but telegramAllowedUserIds is empty; all commands will be denied");
+        warn!(
+            "Telegram bot is configured, but telegramAllowedUserIds is empty; all commands will be denied"
+        );
     }
 
     let client = match reqwest::Client::builder()
@@ -48,15 +75,32 @@ pub async fn run(app: App, bot_tx: Sender<BotMessage>, mut shutdown_rx: Shutdown
         }
     };
 
+    let notifier_client = client.clone();
+    let notifier_token = token.clone();
+    let notifier_handle = tokio::spawn(async move {
+        while let Some(alert) = alert_rx.recv().await {
+            if let Err(error) = send_message(
+                &notifier_client,
+                &notifier_token,
+                alert.telegram_user_id,
+                &alert.text,
+            )
+            .await
+            {
+                warn!(error = %error, "Telegram alert delivery failed");
+            }
+        }
+    });
+
     info!("Telegram bot polling started");
     let mut offset = None;
 
-    loop {
+    'polling: loop {
         let updates = tokio::select! {
             changed = shutdown_rx.changed() => {
                 let _ = changed;
                 debug!("Shutting down Telegram polling task");
-                return;
+                break 'polling;
             }
             result = get_updates(&client, &token, offset) => match result {
                 Ok(updates) => updates,
@@ -66,7 +110,7 @@ pub async fn run(app: App, bot_tx: Sender<BotMessage>, mut shutdown_rx: Shutdown
                         _ = sleep(Duration::from_secs(RETRY_INTERVAL_SECONDS)) => {},
                         _ = shutdown_rx.changed() => {
                             debug!("Shutting down Telegram polling task");
-                            return;
+                            break 'polling;
                         }
                     }
                     continue;
@@ -77,6 +121,13 @@ pub async fn run(app: App, bot_tx: Sender<BotMessage>, mut shutdown_rx: Shutdown
         for update in updates {
             offset = Some(update.update_id.saturating_add(1));
             process_update(&client, &token, &app, &bot_tx, update).await;
+        }
+    }
+
+    notifier_handle.abort();
+    if let Err(error) = notifier_handle.await {
+        if !error.is_cancelled() {
+            warn!(error = %error, "Telegram alert notifier task failed");
         }
     }
 }
@@ -147,12 +198,13 @@ async fn process_update(
         return;
     };
 
+    let sender_id = sender.id;
     let response = if app
         .config
         .telegram_allowed_user_ids
-        .contains(&sender.id)
+        .contains(&sender_id)
     {
-        match execute_command(app, bot_tx, &command).await {
+        match execute_command(app, bot_tx, sender_id, &command).await {
             Ok(response) => response,
             Err(_) => {
                 warn!(command = %command.name, "Telegram command failed");
@@ -174,6 +226,7 @@ async fn process_update(
 async fn execute_command(
     app: &App,
     bot_tx: &Sender<BotMessage>,
+    telegram_user_id: i64,
     command: &ParsedCommand,
 ) -> anyhow::Result<String> {
     match command.name.as_str() {
@@ -193,6 +246,18 @@ async fn execute_command(
             Ok("使い方: /find <Twitchユーザー名>".to_owned())
         }
         "find" | "where" | "seen" => find_user(app, &command.args).await,
+        "alert" if command.args.len() != 1 => {
+            Ok("使い方: /alert <Twitchユーザー名>".to_owned())
+        }
+        "alert" => add_alert(app, telegram_user_id, &command.args).await,
+        "unalert" if command.args.len() != 1 => {
+            Ok("使い方: /unalert <Twitchユーザー名>".to_owned())
+        }
+        "unalert" => remove_alert(app, telegram_user_id, &command.args).await,
+        "alerts" if !command.args.is_empty() => {
+            Ok("使い方: /alerts".to_owned())
+        }
+        "alerts" => list_alerts(app, telegram_user_id).await,
         _ => Ok("不明なコマンドです。/help で使い方を確認してください。".to_owned()),
     }
 }
@@ -221,28 +286,31 @@ async fn add_channels(
     }
 
     let monitored = app.config.channels.read().unwrap();
-    let channels_to_add = requested
-        .into_iter()
-        .filter(|login| {
-            ids_by_login
-                .get(login)
-                .is_some_and(|id| !monitored.contains(id))
-        })
-        .collect::<Vec<_>>();
+    let mut channel_ids_to_add = Vec::new();
+    let mut channel_names_to_add = Vec::new();
+    let mut seen_ids = HashSet::new();
+    for login in requested {
+        if let Some(channel_id) = ids_by_login.get(&login) {
+            if !monitored.contains(channel_id) && seen_ids.insert(channel_id.clone()) {
+                channel_ids_to_add.push(channel_id.clone());
+                channel_names_to_add.push(login);
+            }
+        }
+    }
     drop(monitored);
 
-    if channels_to_add.is_empty() {
+    if channel_ids_to_add.is_empty() {
         return Ok("指定されたチャンネルはすでに監視対象です。".to_owned());
     }
 
     bot_tx
-        .send(BotMessage::JoinChannels(channels_to_add.clone()))
+        .send(BotMessage::JoinChannelIds(channel_ids_to_add))
         .await
         .context("Could not queue channel add request")?;
 
     Ok(format!(
         "監視対象への追加を受け付けました: {}",
-        format_channel_names(&channels_to_add)
+        format_channel_names(&channel_names_to_add)
     ))
 }
 
@@ -270,28 +338,31 @@ async fn remove_channels(
     }
 
     let monitored = app.config.channels.read().unwrap();
-    let channels_to_remove = requested
-        .into_iter()
-        .filter(|login| {
-            ids_by_login
-                .get(login)
-                .is_some_and(|id| monitored.contains(id))
-        })
-        .collect::<Vec<_>>();
+    let mut channel_ids_to_remove = Vec::new();
+    let mut channel_names_to_remove = Vec::new();
+    let mut seen_ids = HashSet::new();
+    for login in requested {
+        if let Some(channel_id) = ids_by_login.get(&login) {
+            if monitored.contains(channel_id) && seen_ids.insert(channel_id.clone()) {
+                channel_ids_to_remove.push(channel_id.clone());
+                channel_names_to_remove.push(login);
+            }
+        }
+    }
     drop(monitored);
 
-    if channels_to_remove.is_empty() {
+    if channel_ids_to_remove.is_empty() {
         return Ok("指定されたチャンネルは監視対象にありません。".to_owned());
     }
 
     bot_tx
-        .send(BotMessage::PartChannels(channels_to_remove.clone()))
+        .send(BotMessage::PartChannelIds(channel_ids_to_remove))
         .await
         .context("Could not queue channel remove request")?;
 
     Ok(format!(
         "監視解除を受け付けました: {}",
-        format_channel_names(&channels_to_remove)
+        format_channel_names(&channel_names_to_remove)
     ))
 }
 
@@ -362,6 +433,108 @@ async fn find_user(app: &App, args: &[String]) -> anyhow::Result<String> {
     }
 
     Ok(format_join_part_events(user_login, &events))
+}
+
+async fn add_alert(
+    app: &App,
+    telegram_user_id: i64,
+    args: &[String],
+) -> anyhow::Result<String> {
+    let requested = normalize_login_args(args, "Alert対象のTwitchユーザー名を指定してください")?;
+    let login = &requested[0];
+    let users = app.get_users(vec![], vec![login.clone()], true).await?;
+    let Some((target_user_id, target_login)) = users.into_iter().next() else {
+        return Ok(format!("Twitchユーザーを確認できませんでした: @{login}"));
+    };
+
+    let inserted = app
+        .config
+        .telegram_alerts
+        .write()
+        .unwrap()
+        .entry(telegram_user_id)
+        .or_default()
+        .insert(target_user_id);
+    if inserted {
+        app.config.save()?;
+        Ok(format!(
+            "Alertを登録しました: @{target_login}（監視対象チャンネルのJOIN/PARTを通知します）"
+        ))
+    } else {
+        Ok(format!("すでにAlert登録済みです: @{target_login}"))
+    }
+}
+
+async fn remove_alert(
+    app: &App,
+    telegram_user_id: i64,
+    args: &[String],
+) -> anyhow::Result<String> {
+    let requested = normalize_login_args(args, "Alert解除するTwitchユーザー名を指定してください")?;
+    let login = &requested[0];
+    let users = app.get_users(vec![], vec![login.clone()], true).await?;
+    let Some((target_user_id, target_login)) = users.into_iter().next() else {
+        return Ok(format!("Twitchユーザーを確認できませんでした: @{login}"));
+    };
+
+    let removed = {
+        let mut subscriptions = app.config.telegram_alerts.write().unwrap();
+        let removed = subscriptions
+            .get_mut(&telegram_user_id)
+            .is_some_and(|user_ids| user_ids.remove(&target_user_id));
+        if subscriptions
+            .get(&telegram_user_id)
+            .is_some_and(|user_ids| user_ids.is_empty())
+        {
+            subscriptions.remove(&telegram_user_id);
+        }
+        removed
+    };
+    if removed {
+        app.config.save()?;
+        Ok(format!("Alertを解除しました: @{target_login}"))
+    } else {
+        Ok(format!("Alert登録はありません: @{target_login}"))
+    }
+}
+
+async fn list_alerts(app: &App, telegram_user_id: i64) -> anyhow::Result<String> {
+    let target_user_ids = app
+        .config
+        .telegram_alerts
+        .read()
+        .unwrap()
+        .get(&telegram_user_id)
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .collect::<Vec<_>>();
+    if target_user_ids.is_empty() {
+        return Ok("Alert登録はありません。/alert <Twitchユーザー名> で追加できます。".to_owned());
+    }
+
+    let users = app.get_users(target_user_ids.clone(), vec![], true).await?;
+    let mut names = target_user_ids
+        .iter()
+        .map(|user_id| {
+            users
+                .get(user_id)
+                .map(|login| format!("@{login}"))
+                .unwrap_or_else(|| format!("Twitch ID {user_id}"))
+        })
+        .collect::<Vec<_>>();
+    names.sort_unstable();
+
+    let truncated = names.len() > LIST_ALERT_LIMIT;
+    names.truncate(LIST_ALERT_LIMIT);
+    let mut response = format!("Alert登録中 ({}):", target_user_ids.len());
+    for name in names {
+        response.push_str(&format!("\n{name}"));
+    }
+    if truncated {
+        response.push_str("\n... (先頭50件のみ表示)");
+    }
+    Ok(response)
 }
 
 fn format_join_part_events(user_login: &str, events: &[JoinPartEvent]) -> String {
@@ -531,6 +704,13 @@ mod tests {
             command.args,
             vec!["#SomeChannel".to_owned(), "other_channel".to_owned()]
         );
+    }
+
+    #[test]
+    fn parses_alert_commands_with_bot_mentions() {
+        let command = parse_command("/alert@myrustlogbot SomeUser").unwrap();
+        assert_eq!(command.name, "alert");
+        assert_eq!(command.args, vec!["SomeUser".to_owned()]);
     }
 
     #[test]

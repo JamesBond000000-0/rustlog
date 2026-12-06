@@ -73,9 +73,12 @@ pub async fn add_channels(
     Json(ChannelsRequest { channels }): Json<ChannelsRequest>,
 ) -> Result<(), Error> {
     let users = app.get_users(channels, vec![], false).await?;
-    let names = users.into_values().collect();
+    let channel_ids = users.into_keys().collect();
 
-    bot_tx.send(BotMessage::JoinChannels(names)).await.unwrap();
+    bot_tx
+        .send(BotMessage::JoinChannelIds(channel_ids))
+        .await
+        .unwrap();
 
     Ok(())
 }
@@ -86,9 +89,12 @@ pub async fn remove_channels(
     Json(ChannelsRequest { channels }): Json<ChannelsRequest>,
 ) -> Result<(), Error> {
     let users = app.get_users(channels, vec![], false).await?;
-    let names = users.into_values().collect();
+    let channel_ids = users.into_keys().collect();
 
-    bot_tx.send(BotMessage::PartChannels(names)).await.unwrap();
+    bot_tx
+        .send(BotMessage::PartChannelIds(channel_ids))
+        .await
+        .unwrap();
 
     Ok(())
 }
