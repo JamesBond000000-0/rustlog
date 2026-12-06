@@ -8,6 +8,11 @@ on:
   release:
     types: [published]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing GitHub Release tag to upload this build to (optional)
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -85,7 +90,9 @@ jobs:
 
   publish-linux-release:
     name: Publish Linux binary to GitHub Release
-    if: github.event_name == 'release' && github.event.action == 'published'
+    if: >-
+      github.event_name == 'release' ||
+      (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
     needs: build-linux-x86_64
     runs-on: ubuntu-22.04
     permissions:
@@ -101,4 +108,6 @@ jobs:
       - name: Upload Linux binary to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$GITHUB_REF_NAME" dist/rustlog-linux-x86_64.tar.gz --clobber
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.release_tag || github.event.release.tag_name }}
+        run: gh release upload "$RELEASE_TAG" dist/rustlog-linux-x86_64.tar.gz --clobber
