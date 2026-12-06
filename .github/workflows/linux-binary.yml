@@ -5,7 +5,8 @@ on:
     branches: [master]
   push:
     branches: [master]
-    tags: ['v*.*.*']
+  release:
+    types: [published]
   workflow_dispatch:
 
 permissions:
@@ -81,3 +82,23 @@ jobs:
           path: rustlog-linux-x86_64.tar.gz
           if-no-files-found: error
           retention-days: 90
+
+  publish-linux-release:
+    name: Publish Linux binary to GitHub Release
+    if: github.event_name == 'release' && github.event.action == 'published'
+    needs: build-linux-x86_64
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download Linux binary artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: rustlog-linux-x86_64
+          path: dist
+
+      - name: Upload Linux binary to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" dist/rustlog-linux-x86_64.tar.gz --clobber
