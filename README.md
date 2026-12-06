@@ -1,7 +1,7 @@
 # Rustlog
 
 ## Description
-Rustlog is a Twitch logging service based on [justlog](https://github.com/gempir/justlog). It provides the same web UI and API, but it utilizes [Clickhouse](https://clickhouse.com) for storage instead of text files. The IRC collector can be configured to retain only JOIN/PART membership events for selected channels, with optional Telegram commands for channel management and user activity lookups.
+Rustlog is a Twitch logging service based on [justlog](https://github.com/gempir/justlog). It provides the same web UI and API, but it utilizes [Clickhouse](https://clickhouse.com) for storage instead of text files. The IRC collector can be configured to retain only JOIN/PART membership events for selected channels, with optional Telegram commands for channel management, user activity lookups, and per-user JOIN/PART alerts.
 
 
 ## Installation

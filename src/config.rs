@@ -2,7 +2,10 @@ use anyhow::Context;
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::{collections::HashSet, sync::RwLock};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::RwLock,
+};
 use tracing::info;
 
 #[derive(Serialize, Deserialize)]
@@ -29,6 +32,8 @@ pub struct Config {
     pub telegram_bot_token: Option<String>,
     #[serde(default)]
     pub telegram_allowed_user_ids: Vec<i64>,
+    #[serde(default)]
+    pub telegram_alerts: RwLock<HashMap<i64, HashSet<String>>>,
     #[serde(skip)]
     config_path: Option<std::path::PathBuf>,
 }

@@ -16,11 +16,12 @@ Available options:
 - `optOut` (object of strings: booleans): List of user ids who opted out from being logged.
 - `adminAPIKey` (string): API key for admin requests.
 - `telegramBotToken` (string or `null`, optional): Telegram Bot API token. When omitted or `null`, Telegram integration is disabled.
-- `telegramAllowedUserIds` (array of integers): Telegram **user IDs** allowed to manage channels and query JOIN/PART logs. An empty list denies all commands. Use the sender's `from.id`, not the chat ID.
+- `telegramAllowedUserIds` (array of integers): Telegram **user IDs** allowed to manage channels, query JOIN/PART logs, and manage personal alerts. An empty list denies all commands. Use the sender's `from.id`, not the chat ID.
+- `telegramAlerts` (object, optional): Alert subscriptions maintained automatically by Telegram commands. Keys are Telegram user IDs and values are Twitch user ID lists; normally you should not edit this field manually.
 
 ## JOIN/PART capture
 
-Rustlog subscribes to Twitch's membership capability and stores only `JOIN` and `PART` events from the channel IDs in `channels`. Other IRC messages are ignored. Channel names added through Telegram are resolved to Twitch channel IDs and saved in the config.
+Rustlog subscribes to Twitch's membership capability and stores only `JOIN` and `PART` events from the channel IDs in `channels`. Other IRC messages are ignored. Channel names added through Telegram are resolved to Twitch channel IDs and saved in the config; the bot passes those IDs to its worker and resolves the current login only when it needs to IRC `JOIN` or `PART`. On startup and periodic rejoin, it looks up the current login by the saved ID, so a channel login rename does not lose the monitored channel.
 
 When Telegram is enabled, use these commands in a private chat with your bot:
 
@@ -28,7 +29,12 @@ When Telegram is enabled, use these commands in a private chat with your bot:
 - `/remove <channel> [channel ...]` — stop monitoring channels.
 - `/channels` — list monitored channels.
 - `/find <username>` — show the latest JOIN/PART records for that username across monitored channels, with UTC timestamps.
+- `/alert <username>` — subscribe yourself to Telegram alerts when that Twitch user JOINs or PARTs a monitored channel.
+- `/unalert <username>` — remove one of your alert subscriptions.
+- `/alerts` — list your alert subscriptions.
 - `/help` — show help.
+
+Alerts are delivered by private Telegram message only to the authorized user who subscribed. Only new JOIN/PART events are sent; registering an alert does not replay old records. The target is saved by Twitch user ID, so the subscription follows username changes; the current login cache is refreshed about every five minutes. Alert subscriptions are saved automatically in `telegramAlerts`.
 
 For example:
 ```json
@@ -55,6 +61,7 @@ Example config:
   "optOut": {},
   "adminAPIKey": "verysecurekey",
   "telegramBotToken": null,
-  "telegramAllowedUserIds": []
+  "telegramAllowedUserIds": [],
+  "telegramAlerts": {}
 }
 ```

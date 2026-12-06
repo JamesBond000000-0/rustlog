@@ -113,6 +113,7 @@ async fn run(config: Config, db: clickhouse::Client) -> anyhow::Result<()> {
     };
 
     let (bot_tx, bot_rx) = mpsc::channel(32);
+    let (alert_tx, alert_rx) = mpsc::channel(1024);
 
     let login_credentials = StaticLoginCredentials::anonymous();
     let mut bot_handle = tokio::spawn(bot::run(
@@ -121,10 +122,12 @@ async fn run(config: Config, db: clickhouse::Client) -> anyhow::Result<()> {
         writer_tx,
         shutdown_rx.clone(),
         bot_rx,
+        alert_tx,
     ));
     let mut telegram_handle = tokio::spawn(telegram::run(
         app.clone(),
         bot_tx.clone(),
+        alert_rx,
         shutdown_rx.clone(),
     ));
     let mut web_handle = tokio::spawn(web::run(app, shutdown_rx.clone(), bot_tx));
