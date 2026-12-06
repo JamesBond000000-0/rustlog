@@ -41,6 +41,7 @@ services:
 The **Linux binary** workflow builds and tests an `x86_64-unknown-linux-gnu` release on Ubuntu 22.04. Download the `rustlog-linux-x86_64` artifact from a successful run under the repository's **Actions** tab. It contains the executable, `config.dist.json`, this README, and the license.
 
 ```sh
+unzip rustlog-linux-x86_64.zip  # GitHub's downloaded artifact wrapper
 tar -xzf rustlog-linux-x86_64.tar.gz
 cd rustlog-linux-x86_64
 cp config.dist.json config.json
