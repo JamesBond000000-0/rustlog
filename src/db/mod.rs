@@ -19,7 +19,7 @@ use crate::{
 use chrono::{DateTime, Datelike, Duration, Utc};
 use clickhouse::{query::RowCursor, Client, Row};
 use rand::{rng, seq::IteratorRandom};
-use schema::StructuredMessage;
+use schema::{MessageType, StructuredMessage};
 use tracing::debug;
 
 const CHANNEL_MULTI_QUERY_SIZE_DAYS: i64 = 14;
@@ -36,11 +36,11 @@ pub async fn read_channel(
 
     let suffix = if params.reverse { "DESC" } else { "ASC" };
 
-    let mut query = format!("SELECT ?fields FROM message_structured WHERE channel_id = ? AND timestamp >= ? AND timestamp < ? ORDER BY timestamp {suffix}");
+    let mut query = format!("SELECT ?fields FROM message_structured WHERE channel_id = ? AND message_type IN (7, 8) AND timestamp >= ? AND timestamp < ? ORDER BY timestamp {suffix}");
 
     if to - from > Duration::days(CHANNEL_MULTI_QUERY_SIZE_DAYS) {
         let count = db
-            .query("SELECT count() FROM (SELECT timestamp FROM message_structured WHERE channel_id = ? AND timestamp >= ? AND timestamp < ? LIMIT 1)")
+            .query("SELECT count() FROM (SELECT timestamp FROM message_structured WHERE channel_id = ? AND message_type IN (7, 8) AND timestamp >= ? AND timestamp < ? LIMIT 1)")
             .bind(channel_id)
             .bind(from.timestamp_millis() as f64 / 1000.0)
             .bind(to.timestamp_millis() as f64 / 1000.0)
@@ -118,7 +118,7 @@ pub async fn read_user(
         FlushBufferResponse::new(flush_buffer, channel_id, Some(user_id), params, (from, to)).await;
 
     let suffix = if params.reverse { "DESC" } else { "ASC" };
-    let mut query = format!("SELECT * FROM message_structured WHERE channel_id = ? AND user_id = ? AND timestamp >= ? AND timestamp < ? ORDER BY timestamp {suffix}");
+    let mut query = format!("SELECT * FROM message_structured WHERE channel_id = ? AND user_id = ? AND message_type IN (7, 8) AND timestamp >= ? AND timestamp < ? ORDER BY timestamp {suffix}");
     apply_limit_offset(&mut query, &buffer_response);
 
     let cursor = db
@@ -137,7 +137,7 @@ pub async fn read_available_channel_logs(
 ) -> Result<Vec<AvailableLogDate>> {
     let timestamps: Vec<i32> = db
         .query(
-            "SELECT toDateTime(toStartOfDay(timestamp)) AS date FROM message_structured WHERE channel_id = ? GROUP BY date ORDER BY date DESC",
+            "SELECT toDateTime(toStartOfDay(timestamp)) AS date FROM message_structured WHERE channel_id = ? AND message_type IN (7, 8) GROUP BY date ORDER BY date DESC",
         )
         .bind(channel_id)
         .fetch_all().await?;
@@ -164,7 +164,7 @@ pub async fn read_available_user_logs(
     user_id: &str,
 ) -> Result<Vec<AvailableLogDate>> {
     let timestamps: Vec<i32> = db
-        .query("SELECT toDateTime(toStartOfMonth(timestamp)) AS date FROM message_structured WHERE channel_id = ? AND user_id = ? GROUP BY date ORDER BY date DESC")
+        .query("SELECT toDateTime(toStartOfMonth(timestamp)) AS date FROM message_structured WHERE channel_id = ? AND user_id = ? AND message_type IN (7, 8) GROUP BY date ORDER BY date DESC")
         .bind(channel_id)
         .bind(user_id)
         .fetch_all().await?;
@@ -185,13 +185,56 @@ pub async fn read_available_user_logs(
     Ok(dates)
 }
 
+#[derive(Deserialize, Row, Debug)]
+pub struct JoinPartEvent {
+    pub channel_login: String,
+    pub timestamp_ms: i64,
+    pub message_type: MessageType,
+}
+
+/// Finds the newest JOIN/PART events for a Twitch login in the configured channels.
+pub async fn find_join_part_events(
+    db: &Client,
+    user_login: &str,
+    channel_ids: &[String],
+) -> Result<Vec<JoinPartEvent>> {
+    if channel_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let channel_placeholders = std::iter::repeat("?")
+        .take(channel_ids.len())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let query_string = format!(
+        "SELECT channel_login, toUnixTimestamp64Milli(timestamp) AS timestamp_ms, message_type \
+         FROM message_structured \
+         WHERE channel_id IN ({channel_placeholders}) \
+           AND lower(user_login) = ? \
+           AND message_type IN (7, 8) \
+         ORDER BY timestamp DESC \
+         LIMIT 20"
+    );
+
+    let mut query = db.query(&query_string);
+    for channel_id in channel_ids {
+        query = query.bind(channel_id.as_str());
+    }
+    let events = query
+        .bind(user_login)
+        .fetch_all::<JoinPartEvent>()
+        .await?;
+
+    Ok(events)
+}
+
 pub async fn read_random_user_line(
     db: &Client,
     channel_id: &str,
     user_id: &str,
 ) -> Result<StructuredMessage<'static>> {
     let total_count = db
-        .query("SELECT count(*) FROM message_structured WHERE channel_id = ? AND user_id = ? ")
+        .query("SELECT count(*) FROM message_structured WHERE channel_id = ? AND user_id = ? AND message_type IN (7, 8) ")
         .bind(channel_id)
         .bind(user_id)
         .fetch_one::<u64>()
@@ -209,9 +252,9 @@ pub async fn read_random_user_line(
     let msg = db
         .query(
             "WITH
-            (SELECT timestamp FROM message_structured WHERE channel_id = ? AND user_id = ? LIMIT 1 OFFSET ?)
+            (SELECT timestamp FROM message_structured WHERE channel_id = ? AND user_id = ? AND message_type IN (7, 8) LIMIT 1 OFFSET ?)
             AS random_timestamp
-            SELECT * FROM message_structured WHERE channel_id = ? AND user_id = ? AND timestamp = random_timestamp",
+            SELECT * FROM message_structured WHERE channel_id = ? AND user_id = ? AND message_type IN (7, 8) AND timestamp = random_timestamp",
         )
         .bind(channel_id)
         .bind(user_id)
@@ -230,7 +273,7 @@ pub async fn read_random_channel_line(
     channel_id: &str,
 ) -> Result<StructuredMessage<'static>> {
     let total_count = db
-        .query("SELECT count(*) FROM message_structured WHERE channel_id = ? ")
+        .query("SELECT count(*) FROM message_structured WHERE channel_id = ? AND message_type IN (7, 8) ")
         .bind(channel_id)
         .fetch_one::<u64>()
         .await?;
@@ -247,9 +290,9 @@ pub async fn read_random_channel_line(
     let msg = db
         .query(
             "WITH
-            (SELECT timestamp FROM message_structured WHERE channel_id = ? LIMIT 1 OFFSET ?)
+            (SELECT timestamp FROM message_structured WHERE channel_id = ? AND message_type IN (7, 8) LIMIT 1 OFFSET ?)
             AS random_timestamp
-            SELECT * FROM message_structured WHERE channel_id = ? AND timestamp = random_timestamp",
+            SELECT * FROM message_structured WHERE channel_id = ? AND message_type IN (7, 8) AND timestamp = random_timestamp",
         )
         .bind(channel_id)
         .bind(offset)
@@ -281,7 +324,7 @@ pub async fn search_user_logs(
 
     let suffix = if params.reverse { "DESC" } else { "ASC" };
 
-    let mut query = format!("SELECT * FROM message_structured WHERE channel_id = ? AND user_id = ? AND positionCaseInsensitive(text, ?) != 0 ORDER BY timestamp {suffix}");
+    let mut query = format!("SELECT * FROM message_structured WHERE channel_id = ? AND user_id = ? AND message_type IN (7, 8) AND positionCaseInsensitive(text, ?) != 0 ORDER BY timestamp {suffix}");
     apply_limit_offset(&mut query, &buffer_response);
 
     let cursor = db
@@ -305,7 +348,7 @@ pub async fn get_channel_stats(
     channel_id: &str,
     range_params: LogRangeParams,
 ) -> Result<(u64, Vec<StatsRow>)> {
-    let mut query = "SELECT count(*) FROM message_structured WHERE channel_id = ?".to_owned();
+    let mut query = "SELECT count(*) FROM message_structured WHERE channel_id = ? AND message_type IN (7, 8)".to_owned();
 
     if range_params.range().is_some() {
         query.push_str(" AND timestamp >= ? AND timestamp < ?");
@@ -322,7 +365,7 @@ pub async fn get_channel_stats(
     let total_count = query.fetch_one().await?;
 
     let mut query =
-        "SELECT count(*) as cnt, user_id FROM message_structured WHERE channel_id = ? AND user_id != ''".to_owned();
+        "SELECT count(*) as cnt, user_id FROM message_structured WHERE channel_id = ? AND message_type IN (7, 8) AND user_id != ''".to_owned();
 
     if range_params.range().is_some() {
         query.push_str(" AND timestamp >= ? AND timestamp < ?");
@@ -351,7 +394,7 @@ pub async fn get_user_stats(
     range_params: LogRangeParams,
 ) -> Result<UserLogsStats> {
     let mut query =
-        "SELECT count(*) FROM message_structured WHERE channel_id = ? AND user_id = ?".to_owned();
+        "SELECT count(*) FROM message_structured WHERE channel_id = ? AND user_id = ? AND message_type IN (7, 8)".to_owned();
 
     if range_params.range().is_some() {
         query.push_str(" AND timestamp >= ? AND timestamp < ?");

@@ -25,6 +25,10 @@ pub struct Config {
     pub opt_out: DashMap<String, bool>,
     #[serde(rename = "adminAPIKey")]
     pub admin_api_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telegram_bot_token: Option<String>,
+    #[serde(default)]
+    pub telegram_allowed_user_ids: Vec<i64>,
     #[serde(skip)]
     config_path: Option<std::path::PathBuf>,
 }

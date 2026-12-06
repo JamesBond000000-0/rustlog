@@ -14,7 +14,31 @@ Available options:
 - `clientSecret` (string): Twitch client secret.
 - `admins` (array of strings): List of usernames who are allowed to use administration commands.
 - `optOut` (object of strings: booleans): List of user ids who opted out from being logged.
-- `adminAPIKey` (string): API key for admin requests
+- `adminAPIKey` (string): API key for admin requests.
+- `telegramBotToken` (string or `null`, optional): Telegram Bot API token. When omitted or `null`, Telegram integration is disabled.
+- `telegramAllowedUserIds` (array of integers): Telegram **user IDs** allowed to manage channels and query JOIN/PART logs. An empty list denies all commands. Use the sender's `from.id`, not the chat ID.
+
+## JOIN/PART capture
+
+Rustlog subscribes to Twitch's membership capability and stores only `JOIN` and `PART` events from the channel IDs in `channels`. Other IRC messages are ignored. Channel names added through Telegram are resolved to Twitch channel IDs and saved in the config.
+
+When Telegram is enabled, use these commands in a private chat with your bot:
+
+- `/add <channel> [channel ...]` — add one or more Twitch channels to the monitored list.
+- `/remove <channel> [channel ...]` — stop monitoring channels.
+- `/channels` — list monitored channels.
+- `/find <username>` — show the latest JOIN/PART records for that username across monitored channels, with UTC timestamps.
+- `/help` — show help.
+
+For example:
+```json
+{
+  "telegramBotToken": "123456789:replace-with-your-bot-token",
+  "telegramAllowedUserIds": [123456789]
+}
+```
+
+Keep the bot token secret. Commands are processed only in private chats and are ignored unless the Telegram sender's numeric user ID is in `telegramAllowedUserIds`. The lookup searches usernames as they appeared in Twitch IRC; it does not merge records across username changes. Existing ClickHouse rows are not deleted or rewritten, but log-reading APIs now filter to JOIN/PART events; only new JOIN/PART events are ingested.
 
 Example config:
 ```json
@@ -29,6 +53,8 @@ Example config:
   "clientSecret": "secret",
   "admins": [],
   "optOut": {},
-  "adminAPIKey": "verysecurekey"
+  "adminAPIKey": "verysecurekey",
+  "telegramBotToken": null,
+  "telegramAllowedUserIds": []
 }
 ```

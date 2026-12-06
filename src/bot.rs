@@ -1,7 +1,7 @@
 use crate::{
     app::App,
     db::schema::{StructuredMessage, UnstructuredMessage},
-    logs::extract::{extract_channel_and_user_from_raw, extract_raw_timestamp},
+    logs::extract::{extract_raw_timestamp, extract_user_id, MessageWithTags},
     ShutdownRx,
 };
 use anyhow::{anyhow, Context};
@@ -34,7 +34,7 @@ pub enum BotMessage {
 lazy_static! {
     static ref MESSAGES_RECEIVED_COUNTERS: IntCounterVec = register_int_counter_vec!(
         "rustlog_messages_received",
-        "How many messages were written",
+        "How many JOIN/PART events were written",
         &["channel_id"]
     )
     .unwrap();
@@ -187,42 +187,89 @@ impl Bot {
     }
 
     async fn write_message(&self, msg: ServerMessage) -> anyhow::Result<()> {
-        // Ignore
-        if matches!(msg, ServerMessage::RoomState(_)) {
+        let irc_message = IRCMessage::from(msg);
+        let raw_irc = irc_message.as_raw_irc();
+        let Some(parsed) = tmi::IrcMessageRef::parse(&raw_irc) else {
+            return Ok(());
+        };
+
+        // The membership capability can deliver other IRC commands too. Persist only
+        // user JOIN/PART events, never chat messages or room-state updates.
+        if !matches!(parsed.command(), tmi::Command::Join | tmi::Command::Part) {
             return Ok(());
         }
 
-        let irc_message = IRCMessage::from(msg);
+        let Some(channel_login) = parsed.channel() else {
+            return Ok(());
+        };
+        let channel_login = channel_login
+            .trim_start_matches('#')
+            .to_ascii_lowercase();
+        if channel_login.is_empty() {
+            return Ok(());
+        }
 
-        if let Some((channel_id, maybe_user_id)) = extract_channel_and_user_from_raw(&irc_message) {
-            if !channel_id.is_empty() {
-                MESSAGES_RECEIVED_COUNTERS
-                    .with_label_values(&[channel_id])
-                    .inc();
+        // Twitch membership JOIN/PART lines usually do not carry room-id tags, so
+        // resolve their channel login through the existing Helix user cache.
+        let channel_id = match parsed.get_tag(tmi::Tag::RoomId) {
+            Some(channel_id) => channel_id.to_owned(),
+            None => match self.app.get_user_id_by_name(&channel_login).await {
+                Ok(channel_id) => channel_id,
+                Err(crate::error::Error::NotFound) => return Ok(()),
+                Err(err) => return Err(err.into()),
+            },
+        };
+
+        // Guard at ingestion time as well as joining only configured channels. This
+        // prevents unrelated membership messages from entering the database.
+        if !self
+            .app
+            .config
+            .channels
+            .read()
+            .unwrap()
+            .contains(&channel_id)
+        {
+            return Ok(());
+        }
+
+        let user_id = extract_user_id(&parsed)
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                let user_login = parsed.prefix().and_then(|prefix| prefix.nick)?;
+                self.app.users.get_id(user_login).flatten()
+            })
+            .unwrap_or_default();
+
+        if self
+            .app
+            .check_opted_out(
+                &channel_id,
+                (!user_id.is_empty()).then_some(user_id.as_str()),
+            )
+            .is_err()
+        {
+            return Ok(());
+        }
+
+        MESSAGES_RECEIVED_COUNTERS
+            .with_label_values(&[channel_id.as_str()])
+            .inc();
+
+        let timestamp = extract_raw_timestamp(&parsed)
+            .unwrap_or_else(|| Utc::now().timestamp_millis().try_into().unwrap());
+        let unstructured = UnstructuredMessage {
+            channel_id: &channel_id,
+            user_id: &user_id,
+            timestamp,
+            raw: &raw_irc,
+        };
+        match StructuredMessage::from_unstructured(&unstructured) {
+            Ok(msg) => {
+                self.writer_tx.send(msg.into_owned()).await?;
             }
-
-            let timestamp = extract_raw_timestamp(&irc_message)
-                .unwrap_or_else(|| Utc::now().timestamp_millis().try_into().unwrap());
-            let user_id = maybe_user_id.unwrap_or_default().to_owned();
-
-            if self.app.config.opt_out.contains_key(&user_id) {
-                return Ok(());
-            }
-
-            let raw_irc = irc_message.as_raw_irc();
-            let unstructured = UnstructuredMessage {
-                channel_id,
-                user_id: &user_id,
-                timestamp,
-                raw: &raw_irc,
-            };
-            match StructuredMessage::from_unstructured(&unstructured) {
-                Ok(msg) => {
-                    self.writer_tx.send(msg.into_owned()).await?;
-                }
-                Err(err) => {
-                    error!("Could not convert message {unstructured:?} to be logged: {err}");
-                }
+            Err(err) => {
+                error!("Could not convert JOIN/PART event {unstructured:?} to be logged: {err}");
             }
         }
 
@@ -309,14 +356,17 @@ impl Bot {
             for (channel_id, channel_name) in channels {
                 match action {
                     ChannelAction::Join => {
-                        info!("Joining channel {channel_name}");
-                        config_channels.insert(channel_id);
-                        client.join(channel_name)?;
+                        if !config_channels.contains(&channel_id) {
+                            info!("Joining channel {channel_name}");
+                            client.join(channel_name)?;
+                            config_channels.insert(channel_id);
+                        }
                     }
                     ChannelAction::Part => {
-                        info!("Parting channel {channel_name}");
-                        config_channels.remove(&channel_id);
-                        client.part(channel_name);
+                        if config_channels.remove(&channel_id) {
+                            info!("Parting channel {channel_name}");
+                            client.part(channel_name);
+                        }
                     }
                 }
             }
