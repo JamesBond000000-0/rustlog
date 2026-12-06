@@ -106,8 +106,42 @@ jobs:
           path: dist
 
       - name: Upload Linux binary to GitHub Release
+        uses: actions/github-script@v7
         env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ inputs.release_tag || github.event.release.tag_name }}
-        run: gh release upload "$RELEASE_TAG" dist/rustlog-linux-x86_64.tar.gz --clobber
+        with:
+          github-token: ${{ github.token }}
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+            const assetPath = 'dist/rustlog-linux-x86_64.tar.gz';
+            const assetName = path.basename(assetPath);
+            const { owner, repo } = context.repo;
+            const tag = process.env.RELEASE_TAG;
+
+            try {
+              if (!fs.existsSync(assetPath)) {
+                throw new Error(`Release archive not found: ${assetPath}`);
+              }
+
+              const { data: release } = await github.rest.repos.getReleaseByTag({ owner, repo, tag });
+              const previousAsset = release.assets.find((asset) => asset.name === assetName);
+              if (previousAsset) {
+                await github.rest.repos.deleteReleaseAsset({ owner, repo, asset_id: previousAsset.id });
+              }
+
+              const { data: uploadedAsset } = await github.rest.repos.uploadReleaseAsset({
+                owner,
+                repo,
+                release_id: release.id,
+                name: assetName,
+                data: fs.readFileSync(assetPath),
+                headers: {
+                  'content-type': 'application/octet-stream',
+                  'content-length': fs.statSync(assetPath).size,
+                },
+              });
+              core.info(`Uploaded ${uploadedAsset.name} to ${tag}.`);
+            } catch (error) {
+              core.setFailed(`Release asset upload failed (${error.status ?? 'unknown'}): ${error.message}`);
+            }
