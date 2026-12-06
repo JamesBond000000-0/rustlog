@@ -38,7 +38,7 @@ services:
 
 ### Linux binary from GitHub Actions
 
-The **Linux binary** workflow builds and tests an `x86_64-unknown-linux-gnu` release on Ubuntu 22.04. Successful runs provide a `rustlog-linux-x86_64` artifact under **Actions** (retained for 90 days). When you publish a GitHub Release, the workflow also attaches `rustlog-linux-x86_64.tar.gz` to that release's **Assets**. The archive contains the executable, `config.dist.json`, this README, and the license.
+The **Linux binary** workflow builds and tests an `x86_64-unknown-linux-gnu` release on Ubuntu 22.04. Successful runs provide a `rustlog-linux-x86_64` artifact under **Actions** (retained for 90 days). When you publish a GitHub Release, the workflow also attaches `rustlog-linux-x86_64.tar.gz` to that release's **Assets**. The archive contains the executable, `config.dist.json`, this README, and the license. To retry or refresh an existing release asset, manually run the workflow and provide its tag in the optional **release_tag** input.
 
 Actions artifact downloads are wrapped in a ZIP; if you download the `.tar.gz` directly from a GitHub Release, skip the `unzip` command below.
 
