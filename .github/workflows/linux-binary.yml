@@ -43,7 +43,21 @@ jobs:
           targets: x86_64-unknown-linux-gnu
 
       - name: Run Rust tests
-        run: cargo test --locked --target x86_64-unknown-linux-gnu
+        shell: bash
+        run: |
+          set +e
+          cargo test --locked --target x86_64-unknown-linux-gnu >rust-test.log 2>&1
+          result=$?
+          cat rust-test.log
+          if [[ $result -ne 0 ]]; then
+            tail -n 50 rust-test.log >>"$GITHUB_STEP_SUMMARY"
+            details="$(tail -n 50 rust-test.log)"
+            details="${details//'%'/'%25'}"
+            details="${details//$'\r'/%0D}"
+            details="${details//$'\n'/%0A}"
+            echo "::error title=Rust test diagnostics::$details"
+          fi
+          exit "$result"
 
       - name: Build release binary
         run: cargo build --release --locked --target x86_64-unknown-linux-gnu
