@@ -1,6 +1,5 @@
 use anyhow::Context;
 use bitflags::bitflags;
-use clickhouse::Row;
 use serde::{Deserialize, Serialize};
 use serde_repr::{Deserialize_repr, Serialize_repr};
 use std::fmt::Write;
@@ -10,6 +9,94 @@ use tmi::{IrcMessageRef, Tag};
 use uuid::Uuid;
 
 pub const MESSAGES_STRUCTURED_TABLE: &str = "message_structured";
+
+/// Column list of `message_structured` in storage order. Used by every
+/// SELECT so the row mapping in `StructuredMessage::from_sql_row` stays
+/// the single source of truth for the column order.
+pub const MESSAGE_COLUMNS: &str = "channel_id, channel_login, timestamp, id, message_type, \
+    user_id, user_login, display_name, color, user_type, badges, badge_info, client_nonce, \
+    emotes, automod_flags, text, message_flags, extra_tags";
+
+impl<'a> StructuredMessage<'a> {
+    pub fn from_sql_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        let badges_json: String = row.get(10)?;
+        let badges: Vec<String> = serde_json::from_str(&badges_json).unwrap_or_default();
+        let extra_tags_json: String = row.get(17)?;
+        let extra_tags: Vec<(String, String)> =
+            serde_json::from_str(&extra_tags_json).unwrap_or_default();
+        let id_raw: String = row.get(3)?;
+        let message_type_raw: i64 = row.get(4)?;
+        let color_raw: Option<i64> = row.get(8)?;
+        let flags_raw: i64 = row.get(16)?;
+
+        Ok(Self {
+            channel_id: Cow::Owned(row.get(0)?),
+            channel_login: Cow::Owned(row.get(1)?),
+            timestamp: row.get::<_, i64>(2)? as u64,
+            id: Uuid::parse_str(&id_raw).unwrap_or_default(),
+            message_type: MessageType::from_u8(message_type_raw as u8)
+                .unwrap_or(MessageType::PrivMsg),
+            user_id: Cow::Owned(row.get(5)?),
+            user_login: Cow::Owned(row.get(6)?),
+            display_name: Cow::Owned(row.get(7)?),
+            color: color_raw.map(|value| value as u32),
+            user_type: Cow::Owned(row.get(9)?),
+            badges: badges.into_iter().map(Cow::Owned).collect(),
+            badge_info: Cow::Owned(row.get(11)?),
+            client_nonce: Cow::Owned(row.get(12)?),
+            emotes: Cow::Owned(row.get(13)?),
+            automod_flags: Cow::Owned(row.get(14)?),
+            text: Cow::Owned(row.get(15)?),
+            message_flags: MessageFlags::from_bits_truncate(flags_raw as u16),
+            extra_tags: extra_tags
+                .into_iter()
+                .map(|(key, value)| (Cow::Owned(key), Cow::Owned(value)))
+                .collect(),
+        })
+    }
+
+    /// Values for an INSERT into `message_structured`, in `MESSAGE_COLUMNS` order.
+    pub fn insert_params(&self) -> Vec<Box<dyn rusqlite::types::ToSql>> {
+        vec![
+            Box::new(self.channel_id.to_string()),
+            Box::new(self.channel_login.to_string()),
+            Box::new(self.timestamp as i64),
+            Box::new(self.id.to_string()),
+            Box::new(self.message_type as i64),
+            Box::new(self.user_id.to_string()),
+            Box::new(self.user_login.to_string()),
+            Box::new(self.display_name.to_string()),
+            Box::new(self.color.map(|value| value as i64)),
+            Box::new(self.user_type.to_string()),
+            Box::new(
+                serde_json::to_string(
+                    &self
+                        .badges
+                        .iter()
+                        .map(|value| value.as_ref())
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap_or_else(|_| "[]".to_owned()),
+            ),
+            Box::new(self.badge_info.to_string()),
+            Box::new(self.client_nonce.to_string()),
+            Box::new(self.emotes.to_string()),
+            Box::new(self.automod_flags.to_string()),
+            Box::new(self.text.to_string()),
+            Box::new(self.message_flags.bits() as i64),
+            Box::new(
+                serde_json::to_string(
+                    &self
+                        .extra_tags
+                        .iter()
+                        .map(|(key, value)| (key.as_ref(), value.as_ref()))
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap_or_else(|_| "[]".to_owned()),
+            ),
+        ]
+    }
+}
 
 bitflags! {
     #[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Default, Clone, Copy)]
@@ -71,12 +158,11 @@ impl MessageFlags {
     }
 }
 
-#[derive(Row, Serialize, Deserialize, Debug, PartialEq, Clone)]
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 pub struct StructuredMessage<'a> {
     pub channel_id: Cow<'a, str>,
     pub channel_login: Cow<'a, str>,
     pub timestamp: u64,
-    #[serde(with = "clickhouse::serde::uuid")]
     id: Uuid,
     pub message_type: MessageType,
     pub user_id: Cow<'a, str>,
@@ -94,7 +180,7 @@ pub struct StructuredMessage<'a> {
     pub extra_tags: Vec<(Cow<'a, str>, Cow<'a, str>)>,
 }
 
-#[derive(Row, Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug)]
 pub struct UnstructuredMessage<'a> {
     pub channel_id: &'a str,
     pub user_id: &'a str,
@@ -533,6 +619,28 @@ pub enum MessageType {
 }
 
 impl MessageType {
+    pub fn from_u8(value: u8) -> Option<Self> {
+        use MessageType::*;
+        Some(match value {
+            0 => Whisper,
+            1 => PrivMsg,
+            2 => ClearChat,
+            3 => RoomState,
+            4 => UserNotice,
+            5 => UserState,
+            6 => Notice,
+            7 => Join,
+            8 => Part,
+            9 => Reconnect,
+            10 => Names,
+            11 => Ping,
+            12 => Pong,
+            13 => ClearMsg,
+            14 => GlobalUserState,
+            _ => return None,
+        })
+    }
+
     fn from_tmi_command(cmd: tmi::Command) -> Option<Self> {
         use MessageType::*;
         let msg_type = match cmd {

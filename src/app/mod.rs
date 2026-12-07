@@ -3,7 +3,7 @@ pub mod cache;
 use self::cache::UsersCache;
 use crate::{
     config::Config,
-    db::{delete_user_logs, writer::FlushBuffer},
+    db::{delete_user_logs, writer::FlushBuffer, Db},
     error::Error,
     Result,
 };
@@ -19,7 +19,7 @@ pub struct App {
     pub token: Arc<AppAccessToken>,
     pub users: UsersCache,
     pub optout_codes: Arc<DashSet<String>>,
-    pub db: Arc<clickhouse::Client>,
+    pub db: Arc<Db>,
     pub config: Arc<Config>,
     pub flush_buffer: FlushBuffer,
 }

@@ -214,3 +214,119 @@ async fn metrics() -> impl IntoApiResponse {
 async fn serve_openapi(Extension(api): Extension<Arc<OpenApi>>) -> impl IntoApiResponse {
     Json(api.as_ref()).into_response()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        app::cache::UsersCache,
+        config::Config,
+        db::{
+            schema::{StructuredMessage, UnstructuredMessage},
+            setup_db, Db,
+        },
+    };
+    use std::time::Duration as StdDuration;
+    use twitch_api::{twitch_oauth2::AppAccessToken, HelixClient};
+
+    fn join_message(user_login: &str, timestamp: u64) -> StructuredMessage<'static> {
+        let raw: &'static str = Box::leak(
+            format!(":{user_login}!{user_login}@{user_login}.tmi.twitch.tv JOIN #rustlog")
+                .into_boxed_str(),
+        );
+        let unstructured = UnstructuredMessage {
+            channel_id: "12345",
+            user_id: "999",
+            timestamp,
+            raw,
+        };
+        StructuredMessage::from_unstructured(&unstructured)
+            .unwrap()
+            .into_owned()
+    }
+
+    /// Smoke test: the web API serves JOIN/PART logs out of the SQLite
+    /// backend on the configured listen address (8025 in production).
+    #[tokio::test]
+    async fn smoke_sqlite_backed_web_api() {
+        let dir = std::env::temp_dir().join(format!("rustlog-smoke-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        std::fs::write(
+            &config_path,
+            r#"{
+                "sqlitePath": "rustlog.db",
+                "listenAddress": "127.0.0.1:18099",
+                "channels": ["12345"],
+                "clientID": "dummy",
+                "clientSecret": "dummy",
+                "admins": [],
+                "optOut": {},
+                "telegramBotToken": null,
+                "telegramAllowedUserIds": []
+            }"#,
+        )
+        .unwrap();
+        let config = Config::load(&config_path).unwrap();
+
+        let db = Db::open_in_memory().unwrap();
+        setup_db(&db).unwrap();
+        db.insert_messages(&[
+            join_message("alice", 1_700_000_000_000),
+            join_message("alice", 1_700_000_060_000),
+        ])
+        .unwrap();
+
+        let token = AppAccessToken::from_existing_unchecked(
+            "dummy".to_owned().into(),
+            None,
+            "dummy",
+            "dummy".to_owned(),
+            None,
+            Some(StdDuration::from_secs(3600)),
+        );
+
+        let app = App {
+            helix_client: HelixClient::default(),
+            token: Arc::new(token),
+            users: UsersCache::default(),
+            optout_codes: Arc::default(),
+            db: Arc::new(db),
+            config: Arc::new(config),
+            flush_buffer: crate::db::writer::FlushBuffer::default(),
+        };
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(());
+        let (bot_tx, _bot_rx) = tokio::sync::mpsc::channel(32);
+        let handle = tokio::spawn(run(app, shutdown_rx, bot_tx));
+
+        let client = reqwest::Client::new();
+        let mut capabilities = None;
+        for _ in 0..50 {
+            if let Ok(response) = client
+                .get("http://127.0.0.1:18099/capabilities")
+                .send()
+                .await
+            {
+                capabilities = Some(response);
+                break;
+            }
+            tokio::time::sleep(StdDuration::from_millis(100)).await;
+        }
+        let capabilities = capabilities.expect("web server did not start");
+        assert!(capabilities.status().is_success());
+
+        let response = client
+            .get("http://127.0.0.1:18099/channelid/12345/2023/11/14")
+            .send()
+            .await
+            .unwrap();
+        assert!(response.status().is_success());
+        let body = response.text().await.unwrap();
+        assert!(body.contains("alice: JOIN"), "unexpected body: {body}");
+        assert!(body.contains("alice"), "unexpected body: {body}");
+
+        shutdown_tx.send(()).unwrap();
+        let _ = tokio::time::timeout(StdDuration::from_secs(5), handle).await;
+    }
+}

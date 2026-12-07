@@ -1,7 +1,6 @@
-use super::schema::StructuredMessage;
-use crate::{db::schema::MESSAGES_STRUCTURED_TABLE, ShutdownRx};
-use anyhow::{anyhow, Context};
-use clickhouse::Client;
+use super::{schema::StructuredMessage, Db};
+use crate::ShutdownRx;
+use anyhow::anyhow;
 use lazy_static::lazy_static;
 use prometheus::{register_int_gauge, IntGauge};
 use std::{ops::Range, sync::Arc, time::Duration};
@@ -71,7 +70,7 @@ impl FlushBuffer {
 }
 
 pub async fn create_writer(
-    db: Client,
+    db: Db,
     mut shutdown_rx: ShutdownRx,
     flush_interval: u64,
 ) -> anyhow::Result<(
@@ -115,7 +114,7 @@ pub async fn create_writer(
     Ok((tx, flush_buffer_clone, handle))
 }
 
-async fn write_chunk_with_retry(db: &Client, buffer: &FlushBuffer) -> anyhow::Result<()> {
+async fn write_chunk_with_retry(db: &Db, buffer: &FlushBuffer) -> anyhow::Result<()> {
     for attempt in 1..=RETRY_COUNT {
         match write_chunk(db, buffer).await {
             Ok(()) => {
@@ -135,27 +134,38 @@ async fn write_chunk_with_retry(db: &Client, buffer: &FlushBuffer) -> anyhow::Re
     ))
 }
 
-async fn write_chunk(db: &Client, buffer: &FlushBuffer) -> anyhow::Result<()> {
-    let messages_read_guard = buffer.messages.read().await;
+async fn write_chunk(db: &Db, buffer: &FlushBuffer) -> anyhow::Result<()> {
+    // Take the buffered messages out so new arrivals are not blocked
+    // while the insert runs. On failure they are put back at the front
+    // so the retry inserts them in order.
+    let messages = {
+        let mut messages_write_guard = buffer.messages.write().await;
+        std::mem::take(&mut *messages_write_guard)
+    };
 
+    if messages.is_empty() {
+        return Ok(());
+    }
+
+    let count = messages.len();
     let started_at = Instant::now();
 
-    let mut insert = db.insert(MESSAGES_STRUCTURED_TABLE)?;
-    for message in messages_read_guard.iter() {
-        insert.write(message).await.context("Could not write row")?;
+    match db.insert_messages(&messages) {
+        Ok(()) => {
+            debug!(
+                "{} messages have been inserted (took {}ms)",
+                count,
+                started_at.elapsed().as_millis()
+            );
+            BATCH_MSG_COUNT_GAGUE.set(count.try_into().unwrap());
+            Ok(())
+        }
+        Err(err) => {
+            let mut messages_write_guard = buffer.messages.write().await;
+            let mut restored = messages;
+            restored.append(&mut messages_write_guard);
+            *messages_write_guard = restored;
+            Err(err.into())
+        }
     }
-    drop(messages_read_guard);
-
-    let mut messages_write_guard = buffer.messages.write().await;
-    insert.end().await.context("Could not end insert")?;
-
-    debug!(
-        "{} messages have been inserted (took {}ms)",
-        messages_write_guard.len(),
-        started_at.elapsed().as_millis()
-    );
-    BATCH_MSG_COUNT_GAGUE.set(messages_write_guard.len().try_into().unwrap());
-    messages_write_guard.clear();
-
-    Ok(())
 }

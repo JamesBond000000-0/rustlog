@@ -11,11 +11,20 @@ use tracing::info;
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Config {
+    /// Legacy ClickHouse settings. They are still accepted so existing
+    /// config files keep loading, but they are ignored since the
+    /// SQLite backend replaced ClickHouse.
+    #[serde(default)]
     pub clickhouse_url: String,
+    #[serde(default)]
     pub clickhouse_db: String,
+    #[serde(default)]
     pub clickhouse_username: Option<String>,
+    #[serde(default)]
     pub clickhouse_password: Option<String>,
-    #[serde(default = "clickhouse_flush_interval")]
+    #[serde(default = "default_sqlite_path")]
+    pub sqlite_path: String,
+    #[serde(default = "clickhouse_flush_interval", alias = "flushInterval")]
     pub clickhouse_flush_interval: u64,
     #[serde(default = "default_listen_address")]
     pub listen_address: String,
@@ -62,4 +71,8 @@ fn default_listen_address() -> String {
 
 fn clickhouse_flush_interval() -> u64 {
     10
+}
+
+fn default_sqlite_path() -> String {
+    String::from("rustlog.db")
 }

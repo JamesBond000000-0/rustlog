@@ -18,8 +18,8 @@ pub enum Error {
     InvalidParam(String),
     #[error("Internal error")]
     Internal,
-    #[error("Database error")]
-    Clickhouse(#[from] clickhouse::error::Error),
+    #[error("Database error: {0}")]
+    Database(#[from] rusqlite::Error),
     #[error("The requested channel has opted out of being logged")]
     ChannelOptedOut,
     #[error("The requested user has opted out of being logged")]
@@ -32,7 +32,7 @@ impl IntoResponse for Error {
     fn into_response(self) -> Response {
         let status_code = match &self {
             Error::Helix(_) | Error::Io(_) | Error::Internal => StatusCode::INTERNAL_SERVER_ERROR,
-            Error::Clickhouse(error) => {
+            Error::Database(error) => {
                 error!("DB error: {error}");
                 StatusCode::INTERNAL_SERVER_ERROR
             }

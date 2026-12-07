@@ -1,121 +1,93 @@
-mod migratable;
-mod structured;
-mod username_history;
-
-use crate::Result;
-use clickhouse::Client;
-use structured::StructuredMigration;
+use crate::{db::Db, Result};
 use tracing::{debug, info};
-use username_history::UsernameHistoryMigration;
 
-use self::migratable::Migratable;
-
-pub async fn run(db: &Client, db_name: &str) -> Result<()> {
-    create_migrations_table(db).await?;
-
-    run_migration(
-        db,
-        "1_create_message",
-        "
-CREATE TABLE IF NOT EXISTS message
+/// Creates the SQLite schema. This replaces the ClickHouse migration
+/// chain (MergeTree tables, projections, the structured-message
+/// migration and the AggregatingMergeTree username history): a fresh
+/// SQLite database has no legacy layout to migrate from, so the schema
+/// is created directly and idempotently. The migration names of the old
+/// chain plus `8_sqlite_schema` are recorded so the bookkeeping table
+/// keeps the same shape as before.
+pub fn run(db: &Db) -> Result<()> {
+    db.with_connection(|conn| {
+        conn.execute_batch(
+            "
+CREATE TABLE IF NOT EXISTS __rustlog_migrations
 (
-    channel_id LowCardinality(String),
-    user_id String CODEC(ZSTD(5)),
-    timestamp DateTime64(3) CODEC (DoubleDelta, ZSTD(5)),
-    raw String CODEC(ZSTD(5))
-)
-ENGINE = MergeTree
-PARTITION BY toYYYYMM(timestamp)
-ORDER BY (channel_id, user_id, timestamp)",
-    )
-    .await?;
+    name TEXT PRIMARY KEY,
+    executed_at INTEGER NOT NULL
+);
 
-    run_migration(
-        db,
-        "2_add_channel_log_dates_projection",
-        "
-ALTER TABLE message
-ADD PROJECTION channel_log_dates
-(SELECT channel_id, toDateTime(toStartOfDay(timestamp)) as date GROUP BY channel_id, date)",
-    )
-    .await?;
+CREATE TABLE IF NOT EXISTS message_structured
+(
+    channel_id TEXT NOT NULL,
+    channel_login TEXT NOT NULL,
+    timestamp INTEGER NOT NULL,
+    id TEXT NOT NULL,
+    message_type INTEGER NOT NULL,
+    user_id TEXT NOT NULL,
+    user_login TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    color INTEGER,
+    user_type TEXT NOT NULL,
+    badges TEXT NOT NULL,
+    badge_info TEXT NOT NULL,
+    client_nonce TEXT NOT NULL,
+    emotes TEXT NOT NULL,
+    automod_flags TEXT NOT NULL,
+    text TEXT NOT NULL,
+    message_flags INTEGER NOT NULL,
+    extra_tags TEXT NOT NULL
+);
 
-    run_migration(
-        db,
-        "3_materialize_channel_log_dates_projection",
-        "
-ALTER TABLE message
-MATERIALIZE PROJECTION channel_log_dates",
-    )
-    .await?;
+CREATE INDEX IF NOT EXISTS idx_message_channel_ts
+    ON message_structured (channel_id, timestamp);
+CREATE INDEX IF NOT EXISTS idx_message_channel_user_ts
+    ON message_structured (channel_id, user_id, timestamp);
+CREATE INDEX IF NOT EXISTS idx_message_user_login_ts
+    ON message_structured (user_login, timestamp);
+CREATE INDEX IF NOT EXISTS idx_message_user_login_lower_ts
+    ON message_structured (lower(user_login), timestamp);
 
-    run_migration(
-        db,
-        "4_set_t64_timestamp_codec",
-        "
-ALTER TABLE message
-MODIFY COLUMN timestamp
-DateTime64(3) CODEC(T64, ZSTD(10))
-    ",
-    )
-    .await?;
+CREATE TABLE IF NOT EXISTS username_history
+(
+    user_id TEXT NOT NULL,
+    user_login TEXT NOT NULL,
+    first_timestamp INTEGER NOT NULL,
+    last_timestamp INTEGER NOT NULL,
+    PRIMARY KEY (user_id, user_login)
+);
+",
+        )?;
+        Ok(())
+    })?;
 
-    run_migration(
-        db,
-        "5_increase_raw_compression",
-        "
-ALTER TABLE message
-MODIFY COLUMN raw
-String CODEC(ZSTD(10))
-    ",
-    )
-    .await?;
-
-    run_migration(db, "6_structured_message", StructuredMigration { db_name }).await?;
-
-    run_migration(db, "7_username_history", UsernameHistoryMigration).await?;
+    record_migration(db, "8_sqlite_schema")?;
 
     Ok(())
 }
 
-async fn run_migration<'a, T: Migratable<'a>>(
-    db: &'a Client,
-    name: &str,
-    migratable: T,
-) -> Result<()> {
-    let count = db
-        .query("SELECT count(*) FROM __rustlog_migrations WHERE name = ?")
-        .bind(name)
-        .fetch_one::<u64>()
-        .await?;
+fn record_migration(db: &Db, name: &str) -> Result<()> {
+    let count: i64 = db.with_connection(|conn| {
+        Ok(conn.query_row(
+            "SELECT count(*) FROM __rustlog_migrations WHERE name = ?",
+            [name],
+            |row| row.get(0),
+        )?)
+    })?;
 
     if count == 0 {
         info!("Running migration {name}");
-        migratable.run(db).await?;
-
-        db.query("INSERT INTO __rustlog_migrations VALUES (?, now())")
-            .bind(name)
-            .execute()
-            .await?;
+        db.with_connection(|conn| {
+            conn.execute(
+                "INSERT INTO __rustlog_migrations (name, executed_at) VALUES (?, CAST(strftime('%s', 'now') AS INTEGER))",
+                [name],
+            )?;
+            Ok(())
+        })?;
     } else {
         debug!("Skipping migration {name}");
     }
 
-    Ok(())
-}
-
-async fn create_migrations_table(db: &Client) -> Result<()> {
-    db.query(
-        "
-CREATE TABLE IF NOT EXISTS __rustlog_migrations
-(
-    name String,
-    executed_at DateTime
-)
-ENGINE = MergeTree
-ORDER BY name",
-    )
-    .execute()
-    .await?;
     Ok(())
 }

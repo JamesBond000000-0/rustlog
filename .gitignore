@@ -2,3 +2,5 @@
 /logs*
 config.json
 /ch-data
+/bench/sqlite-zstd/target
+/bench/sqlite-zstd/Cargo.lock
